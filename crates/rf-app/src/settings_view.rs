@@ -9664,14 +9664,14 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
-const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
+const REPO_URL: &str = "https://github.com/yavasilek/rustyfiles";
 const SITE_URL: &str = "https://rustyfiles.com";
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
 pub(crate) const SOURCEFORGE_REVIEW_URL: &str = "https://sourceforge.net/projects/rustyfiles/reviews/";
 pub(crate) const STORE_REVIEW_URL: &str = "ms-windows-store://review/?ProductId=9N240DPGLG00";
 const REDDIT_URL: &str = "https://www.reddit.com/r/rustyfilesapp/";
-const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-const IDEAS_URL: &str = "https://github.com/gelenmedya/rustyfiles/discussions/categories/ideas";
+const ISSUES_URL: &str = "https://github.com/yavasilek/rustyfiles/issues/new";
+const IDEAS_URL: &str = "https://github.com/yavasilek/rustyfiles/discussions/categories/ideas";
 
 /// The bug form on GitHub with what a reporter rarely writes and we always ask for filled in: the version and build, and the
 /// setup around it (Windows build, architecture, scale, mode, material, language). Many reports waited for a "which version?"
@@ -9719,7 +9719,7 @@ fn query_value(v: &str) -> String {
     }
     out
 }
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const RELEASES_URL: &str = "https://github.com/yavasilek/rustyfiles/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -11416,7 +11416,7 @@ mod bug_report_tests {
         let setup = super::setup_line(true, 26300, "x86_64", 150, "shell mode", "Glass", "tr");
         assert_eq!(setup, "Windows 11, build 26300, x86_64, 150 %, shell mode, Glass, tr");
         let url = super::bug_report_url_with("1.3.4-beta.1 · e19b908 · 2026.12.23 05:10", &setup);
-        assert!(url.starts_with("https://github.com/gelenmedya/rustyfiles/issues/new?template=bug_report.yml&version=1.3.4-beta.1%20%C2%B7%20e19b908"), "{url}");
+        assert!(url.starts_with("https://github.com/yavasilek/rustyfiles/issues/new?template=bug_report.yml&version=1.3.4-beta.1%20%C2%B7%20e19b908"), "{url}");
         assert!(url.contains("&windows=Windows%2011%2C%20build%2026300%2C%20x86_64%2C%20150%20%25%2C%20shell%20mode"), "{url}");
         assert!(!url.contains(' ') && !url.contains('·'), "everything is encoded: {url}");
         assert_eq!(super::query_value("a-b_c.d~e"), "a-b_c.d~e");

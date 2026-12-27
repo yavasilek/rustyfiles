@@ -6,7 +6,7 @@ Version:        %{rfver}
 Release:        1%{?dist}
 Summary:        A file manager that never waits on the disk
 License:        MIT
-URL:            https://github.com/gelenmedya/rustyfiles
+URL:            https://github.com/yavasilek/rustyfiles
 Source0:        rustyfiles
 Source2:        rustyfiles.desktop
 Source3:        rustyfiles.png

@@ -42,7 +42,7 @@ Depends: libc6, libgcc-s1, libxcb1, libxau6, libxdmcp6, libxcb-xkb1, libxkbcommo
 Recommends: libglib2.0-bin, xdg-utils, gvfs-backends
 Section: utils
 Priority: optional
-Homepage: https://github.com/gelenmedya/rustyfiles
+Homepage: https://github.com/yavasilek/rustyfiles
 Description: A file manager that never waits on the disk
   Tabs, dual panes, archives that open like folders and a preview on Space.
   Written from scratch in Rust, for Windows and macOS; Linux port in progress.

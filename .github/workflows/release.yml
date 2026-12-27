@@ -9,6 +9,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег версии (v1.3.5-beta.3)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,6 +22,22 @@ permissions:
   actions: read
 
 jobs:
+  test:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate version
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]
+          grep -qx "version = \"${TAG#v}\"" Cargo.toml
+      - run: cargo test --workspace --locked
+
   # x64 and ARM64 are built side by side on two runners: one after the other on the same runner they took ~16 + ~15 minutes, and
   # neither needs the other. Each hands its program files to the release job below as an artifact.
   build:
@@ -73,7 +95,7 @@ jobs:
           retention-days: 1
 
   release:
-    needs: build
+    needs: [build, test]
     runs-on: windows-latest
     # The "release" environment may only be used from a v* tag (and from main, for the signing test), and only the repository's
     # owner can create a v* tag (the "Release tags" ruleset). Secrets kept in the environment are out of reach of any other run.
@@ -104,7 +126,7 @@ jobs:
         id: v
         shell: pwsh
         run: |
-          $v = '${{ github.ref_name }}'.TrimStart('v')
+          $v = '${{ inputs.tag || github.ref_name }}'.TrimStart('v')
           "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
           "pre=$(if ($v.Contains('-')) { 'true' } else { 'false' })" | Out-File -Append $env:GITHUB_OUTPUT
       # The program files are signed BEFORE packing: Velopack puts them into Setup.exe, the portable zip and the update packages, so
@@ -236,9 +258,17 @@ jobs:
             $s = Get-AuthenticodeSignature $f
             if (-not $s.SignerCertificate) { throw "$f is not signed: $($s.Status)" }
           }
+      - name: Create exact release tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+        run: gh api --method POST repos/${{ github.repository }}/git/refs -f ref="refs/tags/$TAG" -f sha="$SHA"
       - name: Publish
         if: steps.v.outputs.pre != 'true'
-        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ inputs.tag || github.ref_name }}
       - name: Publish (beta)
         if: steps.v.outputs.pre == 'true'
         shell: pwsh
@@ -247,14 +277,27 @@ jobs:
         # Uploaded as a DRAFT, then made public and marked pre-release in ONE call: there is no moment at which a beta is a public
         # ordinary release that an installed copy could take.
         run: |
-          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ inputs.tag || github.ref_name }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release edit ${{ github.ref_name }} --repo ${{ github.repository }} --draft=false --prerelease
+          gh release edit ${{ inputs.tag || github.ref_name }} --repo ${{ github.repository }} --draft=false --prerelease
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish (ARM64)
         # Added to the release the x64 upload made, once it is public (a beta is a pre-release by then, so it never shows as an
         # ordinary release here either)
-        run: vpk upload github -c win-arm64 -o Releases-arm64 --merge --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '--publish' }} --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+        run: vpk upload github -c win-arm64 -o Releases-arm64 --merge --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '--publish' }} --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ inputs.tag || github.ref_name }}
+
+      - name: Windows checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir wincheck
+          cd wincheck
+          sha256sum * > ../rustyfiles-windows-SHA256SUMS.txt
+          cd ..
+          gh release upload "$TAG" rustyfiles-windows-SHA256SUMS.txt --repo "${{ github.repository }}"
+
 
   # Linux packages, an experimental download beside the Windows and Mac files: a Debian package, an RPM (Fedora, openSUSE) and an
   # AppImage for the other distributions. Built inside Ubuntu 20.04, so the program needs glibc 2.30 and runs on Ubuntu 20.04,
@@ -326,24 +369,24 @@ jobs:
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload ${{ github.ref_name }} dist/* --clobber --repo ${{ github.repository }}
+        run: gh release upload ${{ inputs.tag || github.ref_name }} dist/* --clobber --repo ${{ github.repository }}
       - name: Checksums
         # One list for every Linux package the release now holds, read back from the release: a rerun in which one architecture
         # failed leaves that architecture's files from the earlier run on the release, and they stay in the list.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download ${{ github.ref_name }} --repo ${{ github.repository }} --dir onrelease \
+          gh release download ${{ inputs.tag || github.ref_name }} --repo ${{ github.repository }} --dir onrelease \
             --pattern 'rustyfiles-linux-*.deb' --pattern 'rustyfiles-linux-*.rpm' --pattern 'rustyfiles-linux-*.AppImage'
           cd onrelease && sha256sum * > ../rustyfiles-linux-SHA256SUMS && cd .. && cat rustyfiles-linux-SHA256SUMS
-          gh release upload ${{ github.ref_name }} rustyfiles-linux-SHA256SUMS --clobber --repo ${{ github.repository }}
+          gh release upload ${{ inputs.tag || github.ref_name }} rustyfiles-linux-SHA256SUMS --clobber --repo ${{ github.repository }}
 
   winget:
     # Each release (never a beta) goes to winget too: the action opens the update pull request in microsoft/winget-pkgs from the
     # gelenmedya fork, with the new Setup.exe. It needs the WINGET_TOKEN secret (a classic token with the public_repo scope); without
     # it this job does nothing. The first version (0.9.0) was submitted by hand.
     needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
+    if: ${{ github.repository == 'gelenmedya/rustyfiles' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     environment: release
     env:
@@ -369,7 +412,7 @@ jobs:
           identifier: gelenmedya.rustyfiles
           # the x64 installer only: the winget manifest lists x64 (rustyfiles-win-arm64-Setup.exe would match a bare 'Setup\.exe$')
           installers-regex: 'rustyfiles-win-Setup\.exe$'
-          release-tag: ${{ github.ref_name }}
+          release-tag: ${{ inputs.tag || github.ref_name }}
           token: ${{ secrets.WINGET_TOKEN }}
 
   virustotal:
@@ -377,5 +420,5 @@ jobs:
     needs: release
     uses: ./.github/workflows/virustotal.yml
     with:
-      tag: ${{ github.ref_name }}
+      tag: ${{ inputs.tag || github.ref_name }}
     secrets: inherit

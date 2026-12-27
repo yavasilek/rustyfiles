@@ -29,4 +29,4 @@ rustyfiles is removed with Windows Settings › Apps › Installed apps › rust
 Scoop copy). Your settings stay in `%APPDATA%\rustyfiles` until you delete that folder. Anything rustyfiles changed in
 Windows on your request (default file manager, Open / Save dialogs, the Dock) is given back when you turn it off in Settings.
 
-Questions: open an issue at https://github.com/gelenmedya/rustyfiles/issues.
+Questions: open an issue at https://github.com/yavasilek/rustyfiles/issues.

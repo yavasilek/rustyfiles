@@ -49,7 +49,7 @@ const PICTURE_H: u32 = 712;
 #[cfg(test)]
 const PICTURE_MAX_BYTES: usize = 100 * 1024;
 
-const NOTES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases/tag/v";
+const NOTES_URL: &str = "https://github.com/yavasilek/rustyfiles/releases/tag/v";
 
 /// A text in both languages.
 #[derive(Debug, Deserialize)]
