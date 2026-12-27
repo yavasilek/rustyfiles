@@ -381,7 +381,8 @@ fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathB
     match (shown, next) {
         (Some((old, a)), Some((new, b))) => {
             let kind = icons::category(a);
-            kind == icons::category(b) && (kind != Category::Image || old != new
+            kind == icons::category(b) && (old != new || a.is_cloud_placeholder() == b.is_cloud_placeholder())
+                && (kind != Category::Image || old != new
                 || (a.size == b.size && a.modified_ms == b.modified_ms && a.created_ms == b.created_ms))
         }
         _ => false,
@@ -410,6 +411,8 @@ enum TargetDecision {
 fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
     match (shown, next) {
         (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size
+            // Downloading or freeing a cloud file can leave both dates and its size unchanged (#1745).
+            && ea.is_cloud_placeholder() == eb.is_cloud_placeholder()
             && (ea.created_ms == eb.created_ms || icons::category(eb) != Category::Image) => {
             if ea.shown() == eb.shown() { TargetDecision::Same } else { TargetDecision::Renamed }
         }
@@ -1386,7 +1389,7 @@ impl Preview {
     fn property_rows(&self, path: &Path, e: &Entry, cx: &App) -> Vec<(&'static str, String)> {
         // (on request and not asked for yet: no size line, the button below asks for it)
         let waits = cx.global::<crate::settings::Settings>().preview_folder_size_on_request && self.folder_size.as_ref().is_none_or(|(fp, _)| fp != path);
-        let folder_size = if e.is_dir() && !crate::archive_view::is_browsable_path(path) && !waits {
+        let folder_size = if e.is_dir() && crate::archive_view::folder_has_size(path) && !waits {
             let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
             Some(match &self.folder_size {
                 Some((fp, Some(fs))) if fp == path => {
@@ -1594,7 +1597,7 @@ impl Preview {
             // a folder inside an archive has no size on disk to walk; with "on request" set, it waits for the pane's button
             // (discussion 1127: a big folder or a share was walked just by being selected)
             let on_request = cx.global::<crate::settings::Settings>().preview_folder_size_on_request;
-            if e.is_dir() && !crate::archive_view::is_browsable_path(path) && !on_request {
+            if e.is_dir() && crate::archive_view::folder_has_size(path) && !on_request {
                 self.start_folder_size(path.clone(), cx);
             }
         }
@@ -1725,7 +1728,7 @@ pub(crate) fn item_property_rows(
 ) -> Vec<(&'static str, String)> {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut rows: Vec<(&'static str, String)> = vec![(t!("Tür"), icons::type_label(e).to_string())];
-    if e.is_dir() && !crate::archive_view::is_browsable_path(path) {
+    if e.is_dir() && crate::archive_view::folder_has_size(path) {
         if let Some(size) = folder_size {
             rows.push((t!("Boyut"), size));
         }
@@ -1801,6 +1804,10 @@ fn read_text_head(path: &Path) -> Option<String> {
     // UTF-16 LE BOM: check before the null-byte binary sniff because ASCII characters in UTF-16 LE have zero high bytes.
     let s = if buf.starts_with(&[0xFF, 0xFE]) {
         let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else if buf.starts_with(&[0xFE, 0xFF]) {
+        // (the same with the bytes of each letter the other way round)
+        let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u)
     } else if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
         return None; // binary
@@ -1965,7 +1972,7 @@ impl Preview {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let _ = cx.update(|cx| {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
+                snapshot.save_in_background(|_| {});
             });
         }));
         cx.notify();
@@ -2159,7 +2166,7 @@ impl Preview {
         let hash_section: Option<AnyElement> = if e.is_dir() {
             // a folder's size on request (discussion 1127): the button until it is asked for
             let asked = self.folder_size.as_ref().is_some_and(|(fp, _)| *fp == path);
-            (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && !crate::archive_view::is_browsable_path(&path)).then(|| {
+            (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && crate::archive_view::folder_has_size(&path)).then(|| {
                 let path2 = path.clone();
                 div()
                     .id("folder-size-btn")
@@ -2684,6 +2691,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn online_only_changes_reload_the_selected_photo() {
+        use rf_core::{Entry, EntryKind, attrs};
+        let photo = |flags| Some((std::path::PathBuf::from("a.jpg"), Entry::new("a.jpg", EntryKind::File, 4096, 0, 0, flags)));
+        let local = photo(0);
+        let cloud = photo(attrs::RECALL_ON_DATA_ACCESS);
+        for (old, new) in [(&local, &cloud), (&cloud, &local)] {
+            assert_eq!(super::target_decision(old, new), super::TargetDecision::New);
+            assert!(!super::hold_between_same_kind(old, new));
+        }
+        assert_eq!(super::target_decision(&cloud, &photo(attrs::OFFLINE)), super::TargetDecision::Same);
+    }
+
     /// Issue 3526: after a rename the listing arrives under the new name at the same path, size and time.
     /// The pane must refresh its stored entry there instead of dropping it, or its name line stays one
     /// rename behind (the old comparison ignored the name); the picture and text stay, so no reload.
@@ -2812,6 +2832,9 @@ mod tests {
 
         let bin = dir.join("sample.bin");
         std::fs::write(&bin, [0u8, 1, 0, 2, 0, 3, 4]).unwrap();
+        let be = dir.join("be.txt");
+        std::fs::write(&be, "\u{feff}Merhaba dünya\nikinci".encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>()).unwrap();
+        assert_eq!(super::read_text_head(&be).as_deref(), Some("Merhaba dünya\nikinci"));
         assert_eq!(super::read_text_head(&bin), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

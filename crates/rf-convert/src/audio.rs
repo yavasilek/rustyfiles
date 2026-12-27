@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail, ensure};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, Decoder, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CodecParameters, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -185,6 +185,19 @@ enum Engine {
     Opus { decoder: filmcraft_opus::Decoder },
 }
 
+impl Engine {
+    fn new(params: &CodecParameters) -> anyhow::Result<Self> {
+        if params.codec == CODEC_TYPE_OPUS {
+            let head = params.extra_data.as_deref().context("the Opus file has no header")?;
+            let mut decoder = filmcraft_opus::Decoder::new(head).map_err(|e| anyhow::anyhow!("Opus: {e}"))?;
+            decoder.set_trim_pre_skip(true);
+            return Ok(Engine::Opus { decoder });
+        }
+        let decoder = symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(|_| anyhow::anyhow!("the sound's coding is not one the converter reads"))?;
+        Ok(Engine::Symphonia { decoder, buf: None })
+    }
+}
+
 /// An audio file being decoded to interleaved 32-bit float samples.
 pub struct AudioReader {
     format: Box<dyn FormatReader>,
@@ -221,15 +234,7 @@ impl AudioReader {
         let track_id = track.id;
         let params = track.codec_params.clone();
         let bits_per_sample = params.bits_per_sample.or(params.bits_per_coded_sample);
-        let engine = if params.codec == CODEC_TYPE_OPUS {
-            let head = params.extra_data.as_deref().context("the Opus file has no header")?;
-            let mut decoder = filmcraft_opus::Decoder::new(head).map_err(|e| anyhow::anyhow!("Opus: {e}"))?;
-            decoder.set_trim_pre_skip(true);
-            Engine::Opus { decoder }
-        } else {
-            let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(|_| anyhow::anyhow!("the sound's coding is not one the converter reads"))?;
-            Engine::Symphonia { decoder, buf: None }
-        };
+        let engine = Engine::new(&params)?;
         let mut reader = Self { format, engine, track_id, pos, len, block: Vec::new(), first: None, sample_rate: 0, channels: 0, bits_per_sample };
         // the first sound: its size says the channels and the rate
         let first = reader.decode_next()?.context("the file has no sound")?;
@@ -265,8 +270,15 @@ impl AudioReader {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
-                // the end of the file, or the end of a stream that then starts anew (a chained Ogg): done
-                Err(SymError::IoError(_)) | Err(SymError::ResetRequired) => return Ok(None),
+                Err(SymError::IoError(_)) => return Ok(None),
+                // one recording ends and the next begins in the same file, as in the Ogg a web radio sends, one a song: it has a
+                // header of its own, and so a decoder of its own
+                Err(SymError::ResetRequired) => {
+                    let Some(track) = self.format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL) else { return Ok(None) };
+                    self.track_id = track.id;
+                    self.engine = Engine::new(&track.codec_params)?;
+                    continue;
+                }
                 Err(e) => bail!("the file could not be read: {e}"),
             };
             if packet.track_id() != self.track_id {
@@ -361,6 +373,12 @@ pub fn mix_channels(input: &[f32], src: usize, dst: usize, out: &mut Vec<f32>) {
             3 => ((frame[0] + K * frame[2]) / (1.0 + K), (frame[1] + K * frame[2]) / (1.0 + K)),
             4 => ((frame[0] + K * frame[2]) / (1.0 + K), (frame[1] + K * frame[3]) / (1.0 + K)),
             5 => ((frame[0] + K * frame[2] + K * frame[3]) / (1.0 + 2.0 * K), (frame[1] + K * frame[2] + K * frame[4]) / (1.0 + 2.0 * K)),
+            // (6.1 has one channel behind, before the two at the sides: L R C LFE Cb Ls Rs)
+            7 => {
+                let back = K * frame[4];
+                let norm = 1.0 + 2.0 * K + K * K;
+                ((frame[0] + K * (frame[2] + frame[5] + back)) / norm, (frame[1] + K * (frame[2] + frame[6] + back)) / norm)
+            }
             _ => {
                 let (ls, rs) = (frame.get(4).copied().unwrap_or(0.0), frame.get(5).copied().unwrap_or(0.0));
                 let (lb, rb) = (frame.get(6).copied().unwrap_or(0.0), frame.get(7).copied().unwrap_or(0.0));
@@ -886,6 +904,28 @@ mod tests {
         assert_eq!(out.len(), 12);
     }
 
+    /// 6.1 is L R C LFE Cb Ls Rs: the side channels stay on their side, and the one behind is on both.
+    #[test]
+    fn the_sides_of_a_6_1_mix_stay_where_they_are() {
+        let stereo = |channel: usize| {
+            let mut frame = [0.0f32; 7];
+            frame[channel] = 1.0;
+            let mut out = Vec::new();
+            mix_channels(&frame, 7, 2, &mut out);
+            (out[0], out[1])
+        };
+        let (left, right) = stereo(5);
+        assert!(left > 0.1 && right == 0.0, "left side: {left} {right}");
+        let (left, right) = stereo(6);
+        assert!(left == 0.0 && right > 0.1, "right side: {left} {right}");
+        let (left, right) = stereo(4);
+        assert!(left > 0.1 && left == right, "behind: {left} {right}");
+        // all of them at full scale do not clip
+        let mut out = Vec::new();
+        mix_channels(&[1.0; 7], 7, 2, &mut out);
+        assert!(out.iter().all(|v| *v <= 1.0), "{out:?}");
+    }
+
     #[test]
     fn a_wav_has_a_header_that_says_what_follows() {
         let mut cur = Cursor::new(Vec::new());
@@ -1013,6 +1053,51 @@ mod tests {
         assert_eq!((rate, ch), (22_050, 1));
         assert!((b.len() as i64 - 22_050).abs() <= 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two recordings put one after the other are one Ogg file, which is how a web radio's is made.
+    #[test]
+    fn a_joined_ogg_is_read_to_its_end() {
+        // (a tenth of a second of a tone, made with ffmpeg)
+        let one = include_bytes!("../tests/data/tone.opus").as_slice();
+        let dir = tmp("joined");
+        let length = |name: &str, times: usize| {
+            let p = dir.join(name);
+            std::fs::write(&p, one.repeat(times)).unwrap();
+            let (samples, rate, channels) = decode_all(&p);
+            assert_eq!((rate, channels), (48000, 1));
+            samples.len()
+        };
+        let single = length("one.opus", 1);
+        assert!(single >= 4800, "{single}");
+        assert_eq!(length("three.opus", 3), 3 * single);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_joined_vorbis_is_read_to_its_end_or_says_why_not() {
+        // (a tenth of a second of a tone each, made with ffmpeg: 24000 Hz in mono and 16000 Hz in stereo)
+        let one = include_bytes!("../tests/data/tone-24k.ogg").as_slice();
+        let other = include_bytes!("../tests/data/tone-16k-stereo.ogg").as_slice();
+        let dir = tmp("joined-vorbis");
+        let read = |parts: &[&[u8]]| -> anyhow::Result<usize> {
+            let p = dir.join("joined.ogg");
+            std::fs::write(&p, parts.concat()).unwrap();
+            let mut r = AudioReader::open(&p)?;
+            let mut samples = 0;
+            while let Some(b) = r.next_block()? {
+                samples += b.len();
+            }
+            Ok(samples)
+        };
+        let single = read(&[one]).unwrap();
+        assert!(single >= 2000, "{single}");
+        assert_eq!(read(&[one, one, one]).unwrap(), 3 * single);
+        // a part with other channels and another rate is an error: a file that ends before it would look finished
+        assert!(read(&[other]).is_ok(), "it is a good file by itself");
+        let e = read(&[one, other]).unwrap_err().to_string();
+        assert!(e.contains("changes its channels or sample rate"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

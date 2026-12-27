@@ -817,6 +817,16 @@ fn open_main_window_in_front_with_start(
     cx: &mut App,
 ) -> Option<rf_win::switcher::activate::Outcome> {
     let (handle, ws) = open_main_window_handle(start, None, bounds, cx)?;
+    if cfg!(target_os = "linux") {
+        // Linux has no Win32 HWND (hwnd_of is 0): returning None here made the second launch's hand-over
+        // answer "no" even though this window had just opened. The sender then retried and started its
+        // own instance, opening several windows. Raise this window with GPUI instead and report success.
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+            window.on_next_frame(move |window, cx| ws.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        });
+        return Some(rf_win::switcher::activate::Outcome::Gone);
+    }
     let hwnd = handle.update(cx, |_, window, _| look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
     let outcome = rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
     let _ = handle.update(cx, |_, window, _| {
@@ -1300,7 +1310,7 @@ mod elevated_handoff_tests {
 
 /// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as
 /// the next argument), or `--select <file>` / `--select=<file>` (issue 848). Quotes and spaces around the path are dropped.
-/// Decodes a `file://` URI (as passed by desktop `%U` launchers, `xdg-open`, and browsers on Linux)
+/// Decodes a `file://` URI (as passed by desktop launchers and browsers)
 /// into a local filesystem path; non-`file://` arguments are returned unchanged.
 fn decode_file_uri_arg(s: &str) -> String {
     let Some(rest) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &s[7..]) else {
@@ -1326,6 +1336,11 @@ fn decode_file_uri_arg(s: &str) -> String {
         }
         out.push(bytes[i]);
         i += 1;
+    }
+    // In file:///C:/... the slash before the drive belongs to the URI. Keeping it makes the path relative on Windows.
+    #[cfg(windows)]
+    if matches!(out.as_slice(), [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        out.remove(0);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -1379,6 +1394,20 @@ mod select_arg_tests {
         super::select_arg(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn local_file_uris_name_an_absolute_windows_path() {
+        use std::path::Path;
+        let selected = sel(&["--select", "file:///C:/My%20Files/a.txt"]).unwrap();
+        assert!(Path::new(&selected).is_absolute(), "{selected}");
+        assert_eq!(Path::new(&selected), Path::new(r"C:\My Files\a.txt"));
+        assert_eq!(sel(&["--select=FILE://localhost/C%3A/My%20Files/a.txt"]), Some(selected));
+        assert_eq!(super::decode_file_uri_arg("file:///d:/"), "d:/");
+        assert_eq!(super::decode_file_uri_arg("file:///data/a%20b"), "/data/a b");
+        assert_eq!(super::decode_file_uri_arg("file://server/share"), "file://server/share");
+        assert_eq!(super::decode_file_uri_arg("file:///C:relative"), "/C:relative");
+    }
+
     #[test]
     fn explorers_select_and_the_dashed_form_name_the_same_file() {
         let want = Some(r"C:\work\a b.txt".to_string());
@@ -1402,6 +1431,11 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
         let _ = tx.send(p.is_dir());
     });
     rx.recv_timeout(limit).ok()
+}
+
+/// A launcher can pass a file URI for every folder (issue 125). Decode the later ones just like the first, before checking the disk.
+fn folder_launch_arg(arg: &str) -> String {
+    full_launch_path(&decode_file_uri_arg(arg.trim().trim_matches('"')))
 }
 
 /// Paths checked for being folders side by side, against one deadline: shares that do not answer cost the limit once, not each.
@@ -1445,6 +1479,13 @@ impl FolderChecks {
 mod folder_checks_tests {
     use super::FolderChecks;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn extra_folder_arguments_decode_file_uris_once_and_keep_plain_paths() {
+        let paths = [r#""file:///tmp/Second%20folder""#, "/tmp/literal%20name", "file://localhost/tmp/Third%2520folder"];
+        let paths = paths.map(super::folder_launch_arg);
+        assert_eq!(paths, ["/tmp/Second folder", "/tmp/literal%20name", "/tmp/Third%20folder"]);
+    }
 
     /// "slow…" paths answer after 10 s, as a share whose server is gone does; "…dir" ones are folders.
     fn fake_is_dir(p: &std::path::Path) -> bool {
@@ -1513,6 +1554,8 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
 }
 
 pub fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rf_win::memory::configure_heap();
     // (a Dock started in a process group of its own passed "Ctrl+C off" on to every cmd it opened, issue 3318)
     #[cfg(windows)]
     rf_win::shell_switch::allow_ctrl_c();
@@ -1747,7 +1790,7 @@ pub fn main() {
             let later = std::env::args()
                 .enumerate()
                 .skip(2)
-                .map(|(i, x)| (i, full_launch_path(&decode_file_uri_arg(x.trim().trim_matches('"')))))
+                .map(|(i, x)| (i, folder_launch_arg(&x)))
                 .find(|(_, x)| !x.is_empty() && !x.starts_with("--") && is_dir_bounded(PathBuf::from(x), std::time::Duration::from_secs(2)) == Some(true));
             match later {
                 Some((i, x)) => {
@@ -1929,7 +1972,7 @@ pub fn main() {
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
         std::env::args()
             .skip(first_taken + 1)
-            .map(|a| full_launch_path(a.trim().trim_matches('"')))
+            .map(|a| folder_launch_arg(&a))
             .filter(|a| !a.is_empty() && !a.starts_with("--"))
             .collect()
     } else {

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -166,6 +166,15 @@ fn part_path(dst: &Path) -> PathBuf {
     dst.with_file_name(format!(".{}.rf-part", &name[..end]))
 }
 
+/// What asking for a file's bytes to be on the disk came to. A file system that has no such call (some network and FUSE ones) says so;
+/// every other error is a copy that did not arrive.
+fn reached_the_disk(synced: std::io::Result<()>) -> std::io::Result<()> {
+    match synced {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => Ok(()),
+        other => other,
+    }
+}
+
 /// Copies one file's bytes, permissions and times; a link as a link.
 fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let md = std::fs::symlink_metadata(src)?;
@@ -183,7 +192,10 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     }
     let mut from = std::fs::File::open(src)?;
     let tmp = part_path(dst);
-    let mut to = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+    // New, and for its owner alone until it has the source's permissions: a private file could be read by everyone while it was copied.
+    // (What a crash left at the name goes first, and so does a link somebody put there.)
+    let _ = std::fs::remove_file(&tmp);
+    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     let mut buf = vec![0u8; 1 << 20];
     let limit = run.tracker.limit.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
@@ -213,7 +225,8 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
     }
-    to.sync_all().ok();
+    // (a full or failing disk can tell of it only here, and a move removes the original once this has succeeded)
+    reached_the_disk(to.sync_all())?;
     drop(to);
     std::fs::rename(&tmp, dst)?;
     Ok(true)
@@ -240,7 +253,8 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
                     return true;
                 }
             }
-            if let Err(e) = std::fs::create_dir(dst) {
+            // (as closed as the source from the start, open to its owner so that it can be filled)
+            if let Err(e) = std::fs::DirBuilder::new().mode(md.mode() & 0o777 | 0o700).create(dst) {
                 run.fail(dst, &e);
                 return true;
             }
@@ -248,19 +262,28 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
         run.step(src);
         // In a merge only children that were already here may be replaced. Take
         // their identities before the first sibling arrives (issue 5633).
-        let entries: Vec<_> = match std::fs::read_dir(src) {
-            Ok(rd) => rd.flatten().map(|e| {
+        let mut entries = Vec::new();
+        match std::fs::read_dir(src) {
+            Ok(rd) => for e in rd {
+                // (an item that could not be read is one that did not arrive: a move must not remove the folder then)
+                let e = match e {
+                    Ok(e) => e,
+                    Err(e) => {
+                        run.fail(src, &e);
+                        continue;
+                    }
+                };
                 let target = dst.join(e.file_name());
                 let old = if merging {
                     std::fs::symlink_metadata(&target).ok().map(|md| (md.dev(), md.ino()))
                 } else { None };
-                (e.path(), target, old)
-            }).collect(),
+                entries.push((e.path(), target, old));
+            },
             Err(e) => {
                 run.fail(src, &e);
                 return true;
             }
-        };
+        }
         for (child, mut target, old) in entries {
             if let Err(e) = check_arrival(&child, &mut target, old) {
                 run.fail(&target, &e);
@@ -269,6 +292,11 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             if !copy_tree(&child, &target, run) {
                 return false;
             }
+        }
+        // The folder's date, as its files keep theirs; last, since every item put in changes it. One that was there already has its own.
+        if !merging && let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
+            let times = std::fs::FileTimes::new().set_accessed(a).set_modified(m);
+            let _ = std::fs::File::open(dst).and_then(|f| f.set_times(times));
         }
         let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(md.mode() & 0o7777));
         true
@@ -286,6 +314,8 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             }
             Ok(false) => false,
             Err(e) => {
+                // (what was written before the disk was full or the source could not be read further: hidden, and as big as that)
+                let _ = std::fs::remove_file(part_path(dst));
                 run.fail(src, &e);
                 true
             }
@@ -752,6 +782,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A copy that stops half way left its hidden ".rf-part" file behind, which nobody saw taking up the room.
+    #[test]
+    fn a_copy_that_fails_leaves_no_hidden_file() {
+        let d = scratch("leftover");
+        std::fs::create_dir(d.join("out")).unwrap();
+        // (a file that can be opened, but gives an error when it is read from its start)
+        assert!(transfer(Transfer::Copy, &[PathBuf::from("/proc/self/mem")], &d.join("out"), &tracker()).is_err());
+        assert_eq!(std::fs::read_dir(d.join("out")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A move to another disk removes the original after the copy, so a write that failed at the end must not pass for one that worked.
+    #[test]
+    fn only_a_missing_sync_call_is_let_pass() {
+        let says = |code| reached_the_disk(Err(std::io::Error::from_raw_os_error(code)));
+        for full_or_broken in [libc::EIO, libc::ENOSPC, libc::EDQUOT] {
+            assert_eq!(says(full_or_broken).unwrap_err().raw_os_error(), Some(full_or_broken));
+        }
+        for no_such_call in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+            assert!(says(no_such_call).is_ok());
+        }
+        assert!(reached_the_disk(Ok(())).is_ok());
+    }
+
     #[test]
     fn moving_siblings_with_a_common_prefix_keeps_both() {
         let d = scratch("move-prefix");
@@ -765,6 +819,35 @@ mod tests {
         assert_eq!(std::fs::read(d.join("out/a/inner/item")).unwrap(), b"inside");
         assert_eq!(t.results.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_private_item_is_private_while_it_is_copied() {
+        let d = scratch("private");
+        std::fs::create_dir_all(d.join("secret")).unwrap();
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::write(d.join("secret/key"), vec![1u8; 2 << 20]).unwrap();
+        std::fs::set_permissions(d.join("secret/key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(d.join("secret"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // the permissions of the folder and of the file being written, as each report finds them
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let (modes, out) = (seen.clone(), d.join("out/secret"));
+        let t = Tracker::new(
+            Box::new(move |_, _, _| {
+                for p in [out.clone(), out.join(".key.rf-part")] {
+                    if let Ok(m) = std::fs::metadata(&p) {
+                        modes.lock().unwrap().insert((m.is_dir(), m.mode() & 0o777));
+                    }
+                }
+            }),
+            Arc::new(Default::default()),
+        );
+        // (slow enough that the second piece of the file is reported on its own)
+        t.limit.store(8 << 20, Ordering::Relaxed);
+        assert!(transfer(Transfer::Copy, &[d.join("secret")], &d.join("out"), &t).unwrap());
+        assert_eq!(seen.lock().unwrap().iter().copied().collect::<Vec<_>>(), [(false, 0o600), (true, 0o700)]);
+        assert_eq!(std::fs::metadata(d.join("out/secret/key")).unwrap().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -809,6 +892,28 @@ mod tests {
         let said = rx.recv_timeout(Duration::from_secs(20)).expect("the copy waits on the pipe").unwrap_err();
         assert!(said.contains("pipe"), "{said}");
         assert_eq!(std::fs::read(d.join("copy/src/a.txt")).unwrap(), b"x", "the rest is copied");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A copied folder got the day it was copied on, though the files in it kept theirs; so did one moved to another drive.
+    #[test]
+    fn a_copied_folder_keeps_its_date() {
+        let d = scratch("folder-date");
+        std::fs::create_dir_all(d.join("a/sub")).unwrap();
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("a/sub/f"), b"x").unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        let date = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        for p in ["a/sub", "a"] {
+            std::fs::File::open(d.join(p)).unwrap().set_modified(old).unwrap();
+        }
+        assert!(transfer(Transfer::Copy, &[d.join("a")], &d.join("out"), &tracker()).unwrap());
+        assert_eq!((date(&d.join("out/a")), date(&d.join("out/a/sub"))), (old, old));
+        // merged into a folder that is there: that one is not given another's date
+        std::fs::write(d.join("a/new"), b"x").unwrap();
+        std::fs::File::open(d.join("a")).unwrap().set_modified(old).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("a")], &d.join("out"), &tracker()).unwrap());
+        assert!(date(&d.join("out/a")) > old);
         let _ = std::fs::remove_dir_all(&d);
     }
 

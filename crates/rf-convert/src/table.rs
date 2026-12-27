@@ -89,8 +89,14 @@ pub enum Cell {
     Text(String),
     Int(i64),
     Number(f64),
+    /// A number of a CSV file whose text ends in zeros after the point, and that text: `19.90` is not to become `19.9` in another text.
+    Decimal(f64, String),
     Bool(bool),
+    /// A truth value of a CSV file written another way than `TRUE` and `FALSE`, and that text: `true` is not to become `TRUE`.
+    BoolAs(bool, String),
     Date(Stamp),
+    /// A date and time of a CSV file written another way than `2024-05-01 13:30:00`, and that text.
+    DateAs(Stamp, String),
 }
 
 /// A number as text: a whole one without a point, any other as the shortest text that reads back the same.
@@ -106,6 +112,7 @@ impl Cell {
             Cell::Text(s) => s.clone(),
             Cell::Int(i) => i.to_string(),
             Cell::Number(n) => number_text(*n),
+            Cell::Decimal(_, s) | Cell::BoolAs(_, s) | Cell::DateAs(_, s) => s.clone(),
             Cell::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             Cell::Date(d) => d.iso(' '),
         }
@@ -116,7 +123,7 @@ impl Cell {
     }
 
     pub fn is_number(&self) -> bool {
-        matches!(self, Cell::Int(_) | Cell::Number(_))
+        matches!(self, Cell::Int(_) | Cell::Number(_) | Cell::Decimal(..))
     }
 
     /// What a field of a CSV file stands for: a number, a truth value or a date when it is plainly one, else its text. "Plainly" is
@@ -126,14 +133,13 @@ impl Cell {
         if field.is_empty() {
             return Cell::Empty;
         }
-        if field.eq_ignore_ascii_case("true") {
-            return Cell::Bool(true);
-        }
-        if field.eq_ignore_ascii_case("false") {
-            return Cell::Bool(false);
+        for (b, word) in [(true, "TRUE"), (false, "FALSE")] {
+            if field.eq_ignore_ascii_case(word) {
+                return if field == word { Cell::Bool(b) } else { Cell::BoolAs(b, field.to_string()) };
+            }
         }
         if let Some(d) = Stamp::parse(field) {
-            return Cell::Date(d);
+            return if field == d.iso(' ') { Cell::Date(d) } else { Cell::DateAs(d, field.to_string()) };
         }
         let dotted;
         let s = if comma_decimal && field.matches(',').count() == 1 && !field.contains('.') {
@@ -158,7 +164,7 @@ impl Cell {
         }
         match s.parse::<f64>() {
             // ("-0" and "-0.0" keep their sign as text: a number would lose it)
-            Ok(n) if n != 0.0 || !s.starts_with('-') => Cell::Number(n),
+            Ok(n) if n != 0.0 || !s.starts_with('-') => if frac.is_some_and(|f| f.ends_with('0')) { Cell::Decimal(n, s.to_string()) } else { Cell::Number(n) },
             _ => Cell::Text(field.to_string()),
         }
     }
@@ -659,7 +665,14 @@ fn safe_part(name: &str) -> String {
 /// `source` converted to `to`, next to it, never over a file. A workbook of several sheets becomes one workbook for XLSX and ODS and a
 /// file a sheet (`name - Sheet.csv`) for the other formats; the sheets with nothing in them are left out of those. Gives the new files.
 pub fn convert_table_file(source: &Path, to: TableFormat, options: &TableOptions) -> Result<Vec<PathBuf>> {
-    let workbook = read_table(source)?;
+    let mut workbook = read_table(source)?;
+    // (the first row is the headings of these: the blank lines above a table are not)
+    if matches!(to, TableFormat::Json | TableFormat::Html | TableFormat::Markdown) {
+        for sheet in &mut workbook {
+            let blank = sheet.rows.iter().take_while(|r| r.iter().all(Cell::is_empty)).count();
+            sheet.rows.drain(..blank);
+        }
+    }
     let dir = source.parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", source.display()))?;
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if to.holds_sheets() {
@@ -695,6 +708,19 @@ pub fn convert_table_file(source: &Path, to: TableFormat, options: &TableOptions
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_lines_above_a_table_do_not_hide_its_headings() {
+        let dir = tmp("topblank");
+        let src = dir.join("data.csv");
+        std::fs::write(&src, "\n,\nname,qty\ntea,3\n\nbun,4\n").unwrap();
+        let made = |to| std::fs::read_to_string(&convert_table_file(&src, to, &TableOptions { compact_json: true, ..Default::default() }).unwrap()[0]).unwrap();
+        assert_eq!(made(TableFormat::Json), r#"[{"name":"tea","qty":3},{"name":null,"qty":null},{"name":"bun","qty":4}]"#);
+        assert_eq!(made(TableFormat::Markdown), "| name | qty |\n| --- | ---: |\n| tea | 3 |\n|  |  |\n| bun | 4 |\n");
+        assert!(made(TableFormat::Html).contains("<th>name</th><th>qty</th>"));
+        assert_eq!(made(TableFormat::Tsv), "\u{feff}\t\r\n\t\r\nname\tqty\r\ntea\t3\r\n\t\r\nbun\t4\r\n", "a file of lines keeps them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_time_in_an_ods_file_reads_as_a_time() {
@@ -818,7 +844,7 @@ mod tests {
     fn every_pair_keeps_the_cells() {
         let dir = tmp("pairs");
         let src = dir.join("data.csv");
-        std::fs::write(&src, "name,qty,price,ok,day,note\nçay,3,2.5,true,2024-05-01,\"a, \"\"b\"\"\"\nkahve,10,0.75,false,2024-05-02 08:30:00,007\n").unwrap();
+        std::fs::write(&src, "name,qty,price,ok,day,note\nçay,3,2.5,TRUE,2024-05-01,\"a, \"\"b\"\"\"\nkahve,10,0.75,FALSE,2024-05-02 08:30:00,007\n").unwrap();
         let expect = read_table(&src).unwrap();
         for via in [TableFormat::Xlsx, TableFormat::Ods, TableFormat::Json, TableFormat::Tsv] {
             let mid = convert_table_file(&src, via, &TableOptions::default()).unwrap();

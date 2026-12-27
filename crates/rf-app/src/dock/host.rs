@@ -27,8 +27,8 @@
 //! also how GPUI's own `Window::resize` does it).
 
 use crate::settings::SettingsExt as _;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt;
@@ -247,6 +247,15 @@ impl Prefs {
         self.reserve && !self.autohide && !self.desktop_only
     }
 
+    /// The side of an island (as `DockEdge::inward_margin` counts them) on which its own fill starts one pixel further in. A solid
+    /// bar in the app's theme has a line along its inner edge (pull request 2608). Flush with the screen edge (issue 4359), an
+    /// island as high as the bar covered that line with its fill, so it showed only beside the islands. What the pixel frees beyond
+    /// the line is the bar's fill, the same colour, while the bar stands: not for a bar that is there only while a window is
+    /// maximised. A Dock grown under the pointer is one pixel lower at its top with it.
+    fn bar_line_side(&self) -> Option<usize> {
+        (self.reserve && self.theme_solid && !self.hide_maximized && self.edge_gap == 0).then(|| self.position.inward_margin())
+    }
+
     /// The size setting that counts on the main monitor (`home`) or on another one.
     fn size_for(&self, home: bool) -> super::size_pref::DockSizePref {
         super::size_pref::monitor_size(self.size, self.other_same, self.other_size, home)
@@ -462,13 +471,17 @@ struct Dock {
     left_pins: usize,
     /// A full-screen program is in front on this monitor: the islands are hidden.
     fullscreen: bool,
+    /// Full-screen parking (issue 3200): the islands' home client rectangles while they are moved clear of the whole virtual screen
+    /// instead of being hidden with `ShowWindow` (empty when not parked). Windows 10 can bring an island's glass back black after a
+    /// hide and show; a window that was never hidden keeps its glass. Only used while the glass is drawn from the capture.
+    parked: Vec<(isize, Rect)>,
     /// Since when a full-screen program has been seen on this secondary monitor ([`settled_fullscreen`]).
     fullscreen_since: Option<Instant>,
     /// The dock was brought up over a full-screen program for the Start panel ([`peek_over_fullscreen`]): until then it stays up
     /// whatever is said about the program in front.
     peek_until: Option<Instant>,
-    /// The region the middle window has been given last (`None`: none yet, or it must be given again).
-    region: Option<Vec<hit::Part>>,
+    /// The latest region requested for the middle window. Placing the window again cancels any pending retry.
+    region: Option<Rc<MiddleRegion>>,
     /// How far (device px) the side islands' glass is lowered inside their windows now ([`side_drop`]): nothing for the usual side
     /// islands and for a dock at its full height.
     side_drop: i32,
@@ -1109,13 +1122,25 @@ pub(super) fn force_active(mon: MonId, cx: &mut App) {
 
 /// The base of every island view: the window-sized box, text colour, and - only while the glass is not running - the island's own
 /// rounded translucent fill, so the dock is never invisible. The colours are the island's palette at this moment (see `tone.rs`);
-/// `size` is the dock's size factor (the lengths here are dock units).
-pub fn island_box(pal: Palette, fallback: bool, size: f32) -> Div {
+/// `size` is the dock's size factor (the lengths here are dock units). `line`: [`bar_line_side`].
+pub fn island_box(pal: Palette, fallback: bool, size: f32, line: Option<usize>) -> Div {
     div()
         .size_full()
         .text_size(px(13. * size))
         .text_color(pal.text().hsla())
-        .when(fallback, |d| d.bg(pal.fallback_fill().hsla()).rounded(px(radius() * size)))
+        .when(fallback, |d| match line {
+            None => d.bg(pal.fallback_fill().hsla()).rounded(px(radius() * size)),
+            // (a fill of its own, one pixel short on that side: the box and what stands in it stay where they are)
+            Some(side) => {
+                let fill = div().absolute().inset_0().bg(pal.fallback_fill().hsla()).rounded(px(radius() * size));
+                d.child(match side { 0 => fill.left(px(1.)), 1 => fill.top(px(1.)), 2 => fill.right(px(1.)), _ => fill.bottom(px(1.)) })
+            }
+        })
+}
+
+/// The side on which the islands' fill leaves the bar's line free, if any ([`Prefs::bar_line_side`]).
+pub fn bar_line_side(cx: &App) -> Option<usize> {
+    cx.try_global::<Host>()?.prefs.bar_line_side()
 }
 
 /// What a view needs of its island's glass for one frame: the palette now, and a request for another frame while the foreground is
@@ -1372,6 +1397,10 @@ pub fn request_layout(cx: &mut App) {
             }
             let rshift = dock.right_shift;
             let place = !dock.sliding;
+            // (a parked island stays parked: a new layout moves its home, not the island onto the display while a full-screen program
+            // is in front, and the homes kept while parked follow the new layout so coming back puts each island where the layout says
+            // then — after a resolution, scale or monitor change: issue 3200)
+            let parked = place && !dock.parked.is_empty();
             for p in &dock.placed {
                 let pl = geo.placement(p.kind);
                 let own = p.kind != Kind::Middle;
@@ -1379,7 +1408,13 @@ pub fn request_layout(cx: &mut App) {
                     p.glass.borrow_mut().set_shape(lowered_on_edge(pl.glass_in_window(), drop, edge));
                 }
                 let win = if p.kind == Kind::Right && rshift != (0, 0) { shift_rect(pl.window, rshift) } else { pl.window };
-                jobs.push((Job { hwnd: p.hwnd, window: win, parts: own.then(|| side_parts_for(&pl, geo.side_unit, drop, edge, square_right && p.kind == Kind::Right)) }, place));
+                // (set down again past the whole virtual screen: a resolution or monitor change can move its edge)
+                let at = if parked { parked_rect(win, edge) } else { win };
+                jobs.push((Job { hwnd: p.hwnd, window: at, parts: own.then(|| side_parts_for(&pl, geo.side_unit, drop, edge, square_right && p.kind == Kind::Right)) }, place));
+            }
+            if parked {
+                let homes = island_windows(dock);
+                dock.parked = homes;
             }
             dock.region = None;
             if place {
@@ -1422,7 +1457,7 @@ pub fn set_middle_frame(mon: MonId, glass: &Rc<RefCell<IslandGlass>>, shape: [f3
     if hwnd == 0 {
         return;
     }
-    let (region_moved, pill_moved, move_right, lead_moved) = {
+    let (region, pill_moved, move_right, lead_moved) = {
         let Some(host) = host_mut(cx) else { return };
         let unified = host.prefs.unified;
         let use_glass_pill = unified && !host.prefs.effective_plain() && crate::settings::glass_available();
@@ -1467,37 +1502,99 @@ pub fn set_middle_frame(mon: MonId, glass: &Rc<RefCell<IslandGlass>>, shape: [f3
         if live.is_some() {
             dock.live_middle_glass = live;
         }
-        let region_moved = region_differs(dock.region.as_deref(), &parts);
-        if region_moved {
-            dock.region = Some(parts.clone());
-        }
-        (region_moved, pill_moved, move_right, lead_moved)
+        (MiddleRegion::queue(&mut dock.region, parts), pill_moved, move_right, lead_moved)
     };
     if lead_moved {
         super::panel::lead_moved(mon, cx);
     }
-    if !region_moved && !shape_moved && !pill_moved && move_right.is_none() {
+    if region.is_none() && !shape_moved && !pill_moved && move_right.is_none() {
         return;
     }
     let glass = glass.clone();
-    on_message_loop(cx, move || {
+    cx.spawn(async move |cx| {
         if let Some((rhwnd, rwin)) = move_right {
             island::place(rhwnd, rwin);
         }
-        if region_moved {
-            hit::set_region(hwnd, &parts);
-        }
+        let apply = || region.as_ref().and_then(|r| MiddleRegion::apply(r, |parts| hit::set_region(hwnd, parts)));
+        let taken = apply();
         glass.borrow_mut().set_shape(shape);
-    });
+        // The pointer may have stopped on this frame. Give Windows one more chance even if no further frame comes (issue 6720).
+        if taken == Some(false) {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            // SetWindowRgn leaves repainting to the app. Redraw only if the retry actually replaced the region.
+            if apply() == Some(true) {
+                cx.update(|cx| {
+                    if let Some(middle) = middle_island_on(mon, cx) {
+                        middle.update(cx, |_, cx| cx.notify());
+                    }
+                });
+            }
+        }
+    })
+    .detach();
     if pill_moved {
         cx.defer(super::band_backdrop::refresh);
     }
 }
 
-/// Whether the region the window was last given (`None`: none, or forgotten because the window was placed again) is not the one these
-/// `parts` make. A forgotten region always differs, even from the same pieces: it is the new window that has none.
-fn region_differs(last: Option<&[hit::Part]>, parts: &[hit::Part]) -> bool {
-    last != Some(parts)
+struct MiddleRegion {
+    parts: Vec<hit::Part>,
+    refused: Cell<bool>,
+}
+
+impl MiddleRegion {
+    /// Skip identical frames while the request is pending or accepted. A refusal leaves the same pieces eligible again.
+    fn queue(last: &mut Option<Rc<Self>>, parts: Vec<hit::Part>) -> Option<Weak<Self>> {
+        if last.as_ref().is_some_and(|r| !r.refused.get() && r.parts == parts) {
+            return None;
+        }
+        let region = last.insert(Rc::new(Self { parts, refused: Cell::new(false) }));
+        Some(Rc::downgrade(region))
+    }
+
+    /// A newer frame, a layout or closing the Dock drops the old request. It must never overwrite the new window region.
+    fn apply(request: &Weak<Self>, set: impl FnOnce(&[hit::Part]) -> bool) -> Option<bool> {
+        let region = request.upgrade()?;
+        let taken = set(&region.parts);
+        region.refused.set(!taken);
+        Some(taken)
+    }
+}
+
+/// The rectangle of the whole virtual screen: the union of every monitor's rectangle (device px), the room a full-screen program's
+/// island is parked outside of. `None` when the system lists no monitor.
+fn virtual_screen() -> Option<Rect> {
+    let mut monitors = monitors::displays().into_iter().map(|d| d.info.rect);
+    let first = monitors.next()?;
+    Some(monitors.fold(first, |a, r| Rect::new(a.left.min(r.left), a.top.min(r.top), a.right.max(r.right), a.bottom.max(r.bottom))))
+}
+
+/// How far past the virtual screen's edge a parked island stands.
+const PARK_GAP: i32 = 64;
+
+/// Where a full-screen program parks an island: its client rectangle moved wholly past the dock edge of the whole virtual screen, so
+/// the window stays shown (and keeps its glass) while no part of it touches any monitor. The union matters: past this monitor's edge
+/// may be a neighbouring monitor's screen when one stands below or to the right.
+fn parked_rect(r: Rect, edge: DockEdge) -> Rect {
+    let Some(screen) = virtual_screen() else { return r };
+    match edge {
+        DockEdge::Bottom => {
+            let dy = screen.bottom + PARK_GAP - r.top;
+            Rect::new(r.left, r.top + dy, r.right, r.bottom + dy)
+        }
+        DockEdge::Top => {
+            let dy = screen.top - PARK_GAP - r.bottom;
+            Rect::new(r.left, r.top + dy, r.right, r.bottom + dy)
+        }
+        DockEdge::Right => {
+            let dx = screen.right + PARK_GAP - r.left;
+            Rect::new(r.left + dx, r.top, r.right + dx, r.bottom)
+        }
+        DockEdge::Left => {
+            let dx = screen.left - PARK_GAP - r.right;
+            Rect::new(r.left + dx, r.top, r.right + dx, r.bottom)
+        }
+    }
 }
 
 /// Shows or hides the islands of one dock (a full-screen application is in front on its monitor, or left it).
@@ -1546,18 +1643,60 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     let hwnds: Vec<isize> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| p.hwnd).collect() };
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
+    // Full-screen parking (issue 3200, Windows 10): hiding an island with ShowWindow and showing it again after the full-screen
+    // program leaves can leave its glass backdrop black (the reopened Desktop Duplication capture presents a broken picture, and
+    // neither a new duplication nor a whole new device brings it back). Keep the windows shown and only move them past the whole
+    // virtual screen while the program is in front, then put them back at their home rectangles. Only when the glass is drawn from
+    // the capture: with the plain fill or Performance mode hiding works and costs nothing. Off every monitor the glass engine counts
+    // a window as not seen (rf-glass `measure`), so its capture still closes after the grace and a game does not pay for them.
+    let already_parked = !dock.parked.is_empty();
+    let edge = host.prefs.position;
+    let glass_drawn = !host.prefs.effective_plain() && crate::settings::glass_available();
+    // (Windows 10 only for now: it was tried there and nowhere else)
+    let windows_10 = (1..rf_win::osver::WIN11_BUILD).contains(&rf_win::osver::build());
+    let stay_parked = windows_10 && !visible && for_fullscreen && glass_drawn && !dock.tucked;
+    let park = stay_parked && !leaving && !already_parked && dock.geo.is_some();
+    let parked_homes: Vec<(isize, Rect)> = if park || already_parked { island_windows(dock) } else { Vec::new() };
+    let (park_move, coming_back): (Vec<(isize, Rect)>, Vec<(isize, Rect)>) = if park {
+        let moved: Vec<(isize, Rect)> = parked_homes.iter().map(|(h, r)| (*h, parked_rect(*r, edge))).collect();
+        if let Some(d) = host_mut(cx).and_then(|h| h.dock_mut(mon)) {
+            d.parked = parked_homes;
+        }
+        (moved, Vec::new())
+    } else if already_parked && !stay_parked {
+        // (the program left, the dock hides another way now, or the glass is no longer drawn from the capture: the islands come back
+        // to where the layout puts them now, not to rectangles kept from before a resolution, scale or monitor change)
+        let kept = host_mut(cx).and_then(|h| h.dock_mut(mon)).map(|d| std::mem::take(&mut d.parked)).unwrap_or_default();
+        let back = if parked_homes.is_empty() { kept } else { parked_homes };
+        (Vec::new(), back)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let restored = !coming_back.is_empty();
     on_message_loop(cx, move || {
         // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
         // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
-        if !visible {
+        if !visible && park_move.is_empty() && !already_parked {
             for h in &hwnds {
                 island::set_visible(*h, false);
             }
         }
-        for (h, r) in home {
+        // (parked straight from where the stopped slide left them: put back first, they flashed up while still shown)
+        for (h, r) in home.into_iter().filter(|_| park_move.is_empty()) {
             island::place(h, r);
         }
-        if visible {
+        for (h, r) in park_move {
+            island::place(h, r);
+        }
+        for (h, r) in coming_back {
+            island::place(h, r);
+            if visible {
+                island::raise(h);
+            } else {
+                island::set_visible(h, false);
+            }
+        }
+        if visible && !restored {
             for h in hwnds {
                 island::set_visible(h, true);
             }
@@ -2304,6 +2443,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         content: Content { primary: false, search: Search::Field, bell: true },
         left_pins: 0,
         fullscreen: rf_win::dock::fullscreen::on_monitor(d.info.rect),
+        parked: Vec::new(),
         fullscreen_since: None,
         peek_until: None,
         tucked: false,
@@ -2492,6 +2632,7 @@ fn rehost_left(cx: &mut App) {
     super::panel::leading_layout_changed(cx);
     let Some(host) = cx.try_global::<Host>() else { return };
     let merged = host.prefs.merge_left;
+    let edge = host.prefs.position;
     let jobs: Vec<_> = host.docks.iter()
         .filter(|d| d.geo.is_some_and(|g| g.merged != merged))
         .filter_map(|d| Some((d.id, host.compute_geo_for(d, merged)?, d.left.clone()?)))
@@ -2520,7 +2661,11 @@ fn rehost_left(cx: &mut App) {
             let Some(placed) = open_left_window(mon, &geo, glass.clone(), view.clone(), cx) else { continue };
             let pl = geo.placements.left;
             glass.borrow_mut().set_shape(pl.glass_in_window());
-            setup.push(Setup { job: Job { hwnd: placed.hwnd, window: pl.window, parts: Some(rest_parts(&pl, geo.side_unit)) }, glass: glass.clone(), unit: geo.side_unit, show });
+            // (a dock parked for a full-screen program keeps its new island parked too, and shown past the screens with the
+            // others: a window shown for the first time off the screens never needs hiding and showing again — issue 3200)
+            let parked = host_mut(cx).and_then(|h| h.dock_mut(mon)).is_some_and(|d| !d.parked.is_empty());
+            let at = if parked { parked_rect(pl.window, edge) } else { pl.window };
+            setup.push(Setup { job: Job { hwnd: placed.hwnd, window: at, parts: Some(rest_parts(&pl, geo.side_unit)) }, glass: glass.clone(), unit: geo.side_unit, show: show || parked });
             if let Some(dock) = host_mut(cx).and_then(|h| h.dock_mut(mon)) {
                 dock.geo = Some(geo);
                 dock.placed.push(placed);
@@ -3822,6 +3967,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         content: Content::HOME,
         left_pins: 0,
         fullscreen: false,
+        parked: Vec::new(),
         fullscreen_since: None,
         peek_until: None,
         tucked: false,
@@ -4103,7 +4249,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, stands_on_screen, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
+    use super::{Changes, Geo, Kind, MiddleRegion, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, stands_on_screen, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
 
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
@@ -4172,6 +4318,24 @@ mod tests {
         assert!(settled_fullscreen(true, true, &mut since, t + ms(600)));
         assert!(!settled_fullscreen(false, true, &mut since, t + ms(610)), "the dock comes back at once");
         assert!(settled_fullscreen(true, true, &mut None, t), "a dock that is hidden already stays so");
+    }
+
+    /// The islands' fill leaves the bar's line free only flush on a solid One bar in the app's theme that has its room kept.
+    #[test]
+    fn the_islands_fill_leaves_the_bars_line_free_only_flush_on_a_solid_themed_bar() {
+        use crate::settings::DockMaximizedBackdrop as Bar;
+        let bar = Settings { dock_reserve: true, dock_backdrop_always: true, dock_maximized_backdrop: Bar::Solid, dock_bar_app_theme: true, dock_edge_gap: 0, ..Default::default() };
+        assert_eq!(Prefs::of(&bar).bar_line_side(), Some(1), "a Dock at the bottom: the fill's top");
+        for other in [
+            Settings { dock_edge_gap: 2, ..bar.clone() },
+            Settings { dock_bar_app_theme: false, ..bar.clone() },
+            Settings { dock_maximized_backdrop: Bar::MergeBar, ..bar.clone() },
+            Settings { dock_backdrop_always: false, ..bar.clone() },
+            Settings { dock_reserve: false, ..bar.clone() },
+            Settings { dock_backdrop_hide_maximized: true, ..bar.clone() },
+        ] {
+            assert_eq!(Prefs::of(&other).bar_line_side(), None);
+        }
     }
 
     /// The space the layout is given between the left island and the apps (issue 3158): the chosen one with the apps on the left as
@@ -4366,15 +4530,40 @@ mod tests {
         let rest = hit::parts([44.0, 12.0, 600.0, 72.0], 24.0, &[], 700, 100);
         assert!(matches!(grown.last(), Some(Part::Rect(r)) if *r == Rect::new(199, 3, 269, 73)));
         // nothing sent yet, or forgotten by a layout (the window was placed again): always send
-        assert!(region_differs(None, &grown));
+        let mut last = None;
+        let first = MiddleRegion::queue(&mut last, grown.clone()).unwrap();
+        last = None;
+        let next = MiddleRegion::queue(&mut last, grown.clone()).unwrap();
+        assert_eq!(MiddleRegion::apply(&first, |_| panic!("the window was placed again")), None);
         // the same pieces as last time: nothing to send
-        assert!(!region_differs(Some(&grown), &grown));
+        assert!(MiddleRegion::queue(&mut last, grown.clone()).is_none());
+        assert_eq!(MiddleRegion::apply(&next, |p| p == grown), Some(true));
+        assert!(MiddleRegion::queue(&mut last, grown.clone()).is_none());
         // other pieces: send
-        assert!(region_differs(Some(&grown), &rest));
-        assert!(region_differs(Some(&rest), &grown));
+        assert!(MiddleRegion::queue(&mut last, rest).is_some());
+        assert!(MiddleRegion::queue(&mut last, grown).is_some());
         // an empty region is a region too: it is sent the first time
-        assert!(region_differs(None, &[]));
-        assert!(!region_differs(Some(&[]), &[]));
+        last = None;
+        assert!(MiddleRegion::queue(&mut last, vec![]).is_some());
+        assert!(MiddleRegion::queue(&mut last, vec![]).is_none());
+    }
+
+    #[test]
+    fn a_refused_region_can_be_retried_until_the_frame_changes() {
+        let mut last = None;
+        let icon = vec![Part::Rect(Rect::new(213, 9, 351, 147))];
+        let request = MiddleRegion::queue(&mut last, icon.clone()).unwrap();
+        assert_eq!(MiddleRegion::apply(&request, |_| false), Some(false));
+        assert_eq!(MiddleRegion::apply(&request, |p| p == icon), Some(true));
+        assert!(MiddleRegion::queue(&mut last, icon.clone()).is_none());
+
+        let rest = MiddleRegion::queue(&mut last, vec![]).unwrap();
+        assert_eq!(MiddleRegion::apply(&rest, |_| false), Some(false));
+        assert_eq!(MiddleRegion::apply(&rest, |_| false), Some(false));
+        let again = MiddleRegion::queue(&mut last, vec![]).unwrap();
+        assert_eq!(MiddleRegion::apply(&again, |_| false), Some(false));
+        assert!(MiddleRegion::queue(&mut last, icon).is_some());
+        assert_eq!(MiddleRegion::apply(&again, |_| panic!("a late retry would clip the icon")), None);
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {

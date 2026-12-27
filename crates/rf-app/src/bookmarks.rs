@@ -35,7 +35,9 @@ impl Bookmark {
 pub fn local_path(target: &str) -> Option<PathBuf> {
     let t = target.trim();
     let b = t.as_bytes();
-    let is_path = (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\");
+    let is_path = (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\")
+        // (Linux and macOS: every path from the root)
+        || (cfg!(not(windows)) && t.starts_with('/'));
     is_path.then(|| PathBuf::from(t))
 }
 
@@ -89,14 +91,15 @@ fn ensure_loaded(cx: &mut App) {
 
 /// Applies edits queued before the initial disk read finished and reports whether the result needs saving.
 fn apply_loaded(mut loaded: Bookmarks, pending: Vec<PendingEdit>) -> (Bookmarks, bool) {
-    let had_pending = !pending.is_empty();
-    if had_pending {
+    let before = Arc::clone(&loaded.items);
+    if !pending.is_empty() {
         let items = Arc::make_mut(&mut loaded.items);
         for edit in pending {
             edit(items);
         }
     }
-    (loaded, had_pending)
+    let changed = loaded.items != before;
+    (loaded, changed)
 }
 
 /// Installs the bookmarks read off the UI thread, replays any queued edits, and redraws open windows.
@@ -215,6 +218,42 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>) + 'static) {
     cx.refresh_windows();
 }
 
+/// The bookmarks of folders and files follow a rename or a move made in rustyfiles, as the pins do (`places::pins_follow`): the
+/// (old, new) paths of one batch.
+pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
+    ensure_loaded(cx);
+    if is_loading(cx) || followed(&mut cx.global::<Bookmarks>().items.to_vec(), pairs) {
+        let pairs = pairs.to_vec();
+        update(cx, move |items| {
+            followed(items, &pairs);
+        });
+    }
+}
+
+/// [`follow`] on the list itself. Whether any did. Every target is looked up once, so two folders may take each other's names. A
+/// bookmark that has the name of its folder or file gets the new one; a name of the user's own stays.
+fn followed(items: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) -> bool {
+    let mut changed = false;
+    for item in items {
+        match item {
+            Bookmark::Folder { children, .. } => changed |= followed(children, pairs),
+            Bookmark::Link { name, target } => {
+                let Some(old) = local_path(target) else { continue };
+                let goes = |(from, to): &(PathBuf, PathBuf)| crate::places::pins_after(std::slice::from_ref(&old), from, Some(to))?.pop();
+                // (the nearest one, when a folder and something in it were both renamed)
+                let nearest = pairs.iter().filter_map(|p| Some((p.0.as_os_str().len(), goes(p)?))).max_by_key(|(len, _)| *len);
+                let Some((_, new)) = nearest else { continue };
+                if *name == Bookmark::for_path(&old).name() {
+                    *name = Bookmark::for_path(&new).name().to_string();
+                }
+                *target = new.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 // ---- The Netscape bookmark file ("bookmarks.html")
 
 fn unescape(s: &str) -> String {
@@ -271,7 +310,11 @@ fn percent_encode_path(s: &str) -> String {
 fn target_of(href: &str) -> String {
     let h = href.trim();
     match h.strip_prefix("file:///").or_else(|| h.strip_prefix("FILE:///")) {
-        Some(rest) => percent_decode(rest).replace('/', "\\"),
+        Some(rest) => {
+            let path = percent_decode(rest);
+            // ("file:///home/me" on Linux has no drive after the third slash)
+            if cfg!(not(windows)) && path.as_bytes().get(1) != Some(&b':') { format!("/{path}") } else { path.replace('/', "\\") }
+        }
         None => match h.strip_prefix("file://") {
             // a share: file://server/share
             Some(rest) => format!("\\\\{}", percent_decode(rest).replace('/', "\\")),
@@ -283,7 +326,11 @@ fn target_of(href: &str) -> String {
 fn href_of(target: &str) -> String {
     match local_path(target) {
         Some(p) => {
-            let s = p.to_string_lossy().replace('\\', "/");
+            let s = p.to_string_lossy();
+            if s.starts_with('/') {
+                return format!("file://{}", percent_encode_path(&s));
+            }
+            let s = s.replace('\\', "/");
             match s.strip_prefix("//") {
                 Some(share) => format!("file://{}", percent_encode_path(share)),
                 None => format!("file:///{}", percent_encode_path(&s)),
@@ -482,6 +529,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn a_folder_of_linux_is_a_place_and_not_a_web_address() {
+        use super::{href_of, local_path, target_of};
+        let folder = Bookmark::for_path(std::path::Path::new("/home/me/My Work"));
+        let Bookmark::Link { target, .. } = &folder else { panic!() };
+        assert_eq!(local_path(target).as_deref(), Some(std::path::Path::new("/home/me/My Work")));
+        assert_eq!(local_path("https://example.com/a"), None);
+        // and it comes back from an exported file as it was
+        assert_eq!(href_of("/home/me/My Work"), "file:///home/me/My%20Work");
+        assert_eq!(target_of("file:///home/me/My%20Work"), "/home/me/My Work");
+        assert_eq!(parse_html(&to_html(std::slice::from_ref(&folder))), [folder]);
+    }
+
+    #[test]
     #[cfg(windows)]
     fn an_unreadable_bookmarks_file_is_not_overwritten_on_save() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -525,6 +586,25 @@ mod tests {
         save(&path, &recovered).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmarks_follow_a_rename_and_keep_a_name_of_the_users_own() {
+        let top = if cfg!(windows) { r"C:\top" } else { "/top" };
+        let at = |path: &str| path.split('/').fold(std::path::PathBuf::from(top), |dir, part| dir.join(part));
+        let link = |name: &str, target: std::path::PathBuf| Bookmark::Link { name: name.into(), target: target.to_string_lossy().into_owned() };
+        let web = Bookmark::Link { name: "a".into(), target: "https://example.com/a".into() };
+        let group = |children| Bookmark::Folder { name: "a".into(), children };
+        let mut items = vec![link("a", at("a")), link("Mine", at("b")), web.clone(), group(vec![link("in", at("a/in"))]), link("ab", at("ab"))];
+        assert!(!super::followed(&mut items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
+        assert!(super::followed(&mut items, &[(at("a"), at("b")), (at("b"), at("a"))]));
+        assert_eq!(items, [link("b", at("b")), link("Mine", at("a")), web, group(vec![link("in", at("b/in"))]), link("ab", at("ab"))]);
+    }
+
+    #[test]
+    fn queued_edits_that_change_nothing_do_not_write_the_file() {
+        let (_, should_save) = apply_loaded(Bookmarks::default(), vec![Box::new(|_| {})]);
+        assert!(!should_save);
     }
 
     #[test]

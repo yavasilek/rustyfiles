@@ -160,6 +160,12 @@ fn search_box_places(strip: bool, sub: Option<Sub>) -> (bool, bool) {
     (!strip, strip && sub == Some(Sub::Overview))
 }
 
+/// Whether the search box is drawn anywhere on this page: in a narrow pane only the Overview has it.
+fn search_box_shown(strip: bool, sub: Option<Sub>) -> bool {
+    let (in_nav, in_page) = search_box_places(strip, sub);
+    in_nav || in_page
+}
+
 /// Whether the list of pages is drawn as a strip of icons: the pane is narrow, and the full list (248 px) would leave the settings
 /// themselves a column too thin to read (the user's pictures: the app's sidebar and this list took 464 px of a 736 px window, and the
 /// settings had 200). A pane that has not been measured yet gets the full list.
@@ -212,6 +218,8 @@ thread_local! {
     /// How many settings were picked from the search so far (names each pick's pulse).
     static FIND_PICKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PAGE_SCROLL: std::cell::RefCell<Option<ScrollHandle>> = const { std::cell::RefCell::new(None) };
+    /// The window whose list of pages goes to its top at the next draw: the search box stands there ([`focus_search`]).
+    static NAV_TO_TOP: std::cell::Cell<Option<WindowId>> = const { std::cell::Cell::new(None) };
     /// Last painted scroll offset of the Settings page, to dismiss an open dropdown popup when the page scrolls.
     static SETTINGS_SCROLL_Y: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }
@@ -624,10 +632,10 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
                         h_flex()
                             .min_h(px(44.))
                             .px_4()
+                            .py_2()
                             .gap_4()
                             .items_center()
-                            .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(crate::settings_keys::title_now(&all[i].title, s)))
-                            .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(all[i].sub))),
+                            .child(words_and_place(p, div().whitespace_normal().text_sm().child(crate::settings_keys::title_now(&all[i].title, s)), all[i].sub)),
                     )
                     .into_any_element(),
             );
@@ -1063,6 +1071,47 @@ fn show_results(cx: &mut App) {
     });
 }
 
+/// The search key (Ctrl+F) in Settings: its own search box takes the keyboard, not the toolbar's, which looks for files (issue 6634).
+/// What is in the box is selected, so that typing replaces it. A page without the box (a narrow pane) gives way to the Overview,
+/// which draws it; Back returns to that page while the box is empty.
+pub(crate) fn focus_search(window: &mut Window, cx: &mut App) {
+    let strip = nav_is_strip(ui(cx).pane_w);
+    if !search_box_shown(strip, ui(cx).at.sub) {
+        open_place(Place::sub(Sub::Overview), cx);
+    }
+    // (a result was picked: its results again, as with a click into the box. The box tells of its focus only in the window it was made in)
+    if ui(cx).result_for.is_some() {
+        show_results(cx);
+    }
+    // (the box scrolls with what it stands in: scrolled away, it would take the keys unseen)
+    if strip {
+        PAGE_SCROLL.with(|s| {
+            if let Some(scroll) = s.borrow().as_ref() {
+                scroll.set_offset(Point::default());
+            }
+        });
+    } else {
+        NAV_TO_TOP.with(|w| w.set(Some(window.window_handle().window_id())));
+    }
+    match ui(cx).search.clone() {
+        Some(search) => search.update(cx, |st, cx| {
+            st.focus(window, cx);
+            st.select_all(window, cx);
+        }),
+        // (Settings was not drawn yet: at its first draw)
+        None => ui(cx).focus_search = true,
+    }
+    window.refresh();
+}
+
+/// Whether the search box still has this window's keyboard though the place shown does not draw it: Back left its page, or the window
+/// became too narrow for it. No shortcut would work until a click, so the workspace takes the keyboard back.
+pub(crate) fn search_box_gone(shown: &rf_core::Location, window: &Window, cx: &App) -> bool {
+    let Some(u) = cx.try_global::<Ui>() else { return false };
+    let drawn = matches!(shown, rf_core::Location::Settings) && search_box_shown(nav_is_strip(u.pane_w), u.at.sub);
+    !drawn && u.search.as_ref().is_some_and(|s| s.focus_handle(cx).is_focused(window))
+}
+
 /// Whether what happened in the search box asks for the results again: Enter, or the box being clicked into (typing does it already:
 /// a changed query is no picked one).
 fn shows_results_again(ev: &rf_ui::input::InputEvent) -> bool {
@@ -1348,6 +1397,23 @@ pub(crate) const WORDS_MIN: f32 = 120.0;
 /// the row is too narrow for both (the row is a wrapping one). It is never wider than the row.
 pub(crate) fn beside(control: AnyElement) -> Div {
     h_flex().flex_shrink_0().max_w_full().ml_auto().child(control)
+}
+
+/// The words of a row that leads to another page, and where that page is: the place stands at the right end, and goes under the words
+/// when the row is too narrow for both.
+///
+/// WHY: the place kept its width and the words were what gave way, so in a narrow window a title stood letter under letter, as the
+/// cards' titles did ([`WORDS_MIN`]). The place is never wider than the row: in some languages it alone is longer than that.
+fn words_and_place(p: &Palette, words: Div, to: Sub) -> Div {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y(space::XXS)
+        .items_center()
+        .child(words.flex_1().min_w(px(WORDS_MIN)))
+        .child(div().flex_shrink_0().max_w_full().text_xs().text_color(p.text_secondary).child(path_text(to)))
 }
 
 pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
@@ -2005,8 +2071,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let strip = nav_is_strip(ui(cx).pane_w);
     let pane_w = ui(cx).pane_w;
     crate::settings_cards::set_page_width(if pane_w <= 0. { 0. } else { (pane_w - if strip { NAV_STRIP_W } else { NAV_W }).min(980.) });
+    let nav_scroll = window.use_keyed_state("settings-nav-scroll", cx, |_, _| ScrollHandle::new()).read(cx).clone();
+    if NAV_TO_TOP.with(|w| w.get()) == Some(window.window_handle().window_id()) {
+        NAV_TO_TOP.with(|w| w.set(None));
+        nav_scroll.set_offset(Point::default());
+    }
     // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
-    let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3();
+    let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().track_scroll(&nav_scroll).px_3();
     // (no gap between the rows, or the pointer moving from one to the next is over neither: each row's hit area takes half of the
     // 2 px on either side. What stands above them gives the first row's half back, so that nothing moves)
     nav = if strip { nav.pt(rems(1.1875)) } else { nav.pt_5() };
@@ -2392,8 +2463,7 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
                         .gap_4()
                         .items_center()
                         .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(div().flex_1().min_w_0().text_sm().child(shown))
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                        .child(words_and_place(p, div().text_sm().child(shown), to))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),
@@ -4466,6 +4536,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
         .rounded(px(12.))
         .border_1()
         .border_color(transparent_black())
+        .key_context(crate::actions::SLIDER_CTX)
         .track_focus(&focus)
         .focus(|s| s.border_color(p.accent))
         // (the probe records where the slider is; the mouse events do not carry the element's box)
@@ -4485,7 +4556,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.accent).w(relative(frac))),
         )
         .child(
             // The thumb's lane is the slider's inner width less one thumb, and the thumb sits at a share of it. Measured from the
@@ -4525,7 +4596,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                 apply_drag(slider_position_at(f32::from(e.event.position.x), f32::from(b.left()), f32::from(b.size.width), thumb_w, max), cx);
             }
         })
-        // (captured, so the arrows reach the slider before the file list's own shortcuts do)
+        // (the arrows get here only because `actions::SLIDER_CTX` keeps them from the file list's shortcuts)
         .capture_key_down({
             let get = spec.get.clone();
             let big = spec.big;
@@ -4586,7 +4657,7 @@ pub(crate) fn slider_frozen(p: &Palette, value: u8, max: u8) -> AnyElement {
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.text_secondary).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.text_secondary).w(relative(frac))),
         )
         .child(
             div().absolute().top(px(3.)).left_0().right(px(THUMB)).h(px(THUMB)).child(
@@ -9475,14 +9546,13 @@ fn privacy(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         .gap_4()
                         .items_center()
                         .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(
+                        .child(words_and_place(
+                            p,
                             v_flex()
-                                .flex_1()
-                                .min_w_0()
                                 .child(div().text_sm().whitespace_normal().child(title))
                                 .child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(state)),
-                        )
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                            to,
+                        ))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),
@@ -10990,6 +11060,16 @@ mod hyperglass_tests {
         }
         assert_eq!(super::search_box_places(true, Some(Sub::Overview)), (false, true), "the strip has no room: the Overview draws it");
         assert_eq!(super::search_box_places(true, Some(Sub::DockGeneral)), (false, false));
+    }
+
+    /// Issue 6634: Ctrl+F stays on the page where the search box is drawn, and opens the Overview where it is not.
+    #[test]
+    fn the_search_key_leaves_a_page_only_where_the_search_box_is_not_drawn() {
+        use crate::settings_nav::Sub;
+        for sub in [Some(Sub::Overview), Some(Sub::DockGeneral), Some(Sub::Shortcuts), None] {
+            assert!(super::search_box_shown(false, sub), "the full list has the box on every page: {sub:?}");
+            assert_eq!(super::search_box_shown(true, sub), sub == Some(Sub::Overview), "the strip of icons: {sub:?}");
+        }
     }
 
     #[test]
