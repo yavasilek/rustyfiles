@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     # (the maintainers' own text is never touched)
     if: >-
+      github.repository == 'gelenmedya/rustyfiles' &&
       !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
         github.event.comment.author_association || github.event.issue.author_association)
     steps:

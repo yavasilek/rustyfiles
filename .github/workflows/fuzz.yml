@@ -7,8 +7,6 @@ name: Fuzz
 # Kani (the model checker, below) runs on the same schedule.
 # Not on every push or pull request: ten minutes a target is too long for that. By hand: Actions > Fuzz > Run workflow.
 on:
-  schedule:
-    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:

@@ -7,8 +7,6 @@ name: Release
 # PRE-RELEASE: installed copies leave pre-releases out when they look for updates (unless their
 # beta switch is on, or they are a beta themselves), so nobody is moved to a beta by itself.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -17,9 +15,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  # (the SignPath action reads the uploaded unsigned files back through the Actions API)
-  actions: read
+  contents: read
 
 jobs:
   test:
@@ -95,6 +91,9 @@ jobs:
           retention-days: 1
 
   release:
+    permissions:
+      contents: write
+      actions: read
     needs: [build, test]
     runs-on: windows-latest
     # The "release" environment may only be used from a v* tag (and from main, for the signing test), and only the repository's
@@ -352,6 +351,8 @@ jobs:
           if-no-files-found: error
 
   linux-upload:
+    permissions:
+      contents: write
     # Added to the release the Windows upload made, once it is public: the release keeps its pre-release mark and stays the latest
     # or not as it was. --clobber lets a rerun of this job replace the files. It runs when one architecture failed too, with the
     # packages that were built; the checksum list is then made from what the release holds.
@@ -416,6 +417,8 @@ jobs:
           token: ${{ secrets.WINGET_TOKEN }}
 
   virustotal:
+    permissions:
+      contents: write
     # The installers go to VirusTotal and the report links into the release notes: see virustotal.yml (needs VT_API_KEY)
     needs: release
     uses: ./.github/workflows/virustotal.yml

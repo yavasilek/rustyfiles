@@ -5,8 +5,6 @@ name: Badges
 # and update packages, which were 98% of it. The number goes to downloads.json on the `badges` branch (one commit, replaced each
 # time) and the README shows it through shields.io's endpoint badge.
 on:
-  schedule:
-    - cron: "17 */6 * * *"
   workflow_dispatch:
 
 permissions:

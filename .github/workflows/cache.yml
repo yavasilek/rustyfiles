@@ -9,15 +9,6 @@ name: Build cache
 # the dependencies or the toolchain change: Cargo.lock and the manifests on a push, a new stable Rust on the daily run. When
 # the cache for the current state already exists, a job ends after looking it up.
 on:
-  push:
-    branches: [main]
-    paths:
-      - Cargo.lock
-      - "**/Cargo.toml"
-      - .cargo/config.toml
-      - .github/workflows/cache.yml
-  schedule:
-    - cron: "37 2 * * *"
   workflow_dispatch:
 
 permissions:
