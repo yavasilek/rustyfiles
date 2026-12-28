@@ -565,26 +565,65 @@ fn xlsx_sheet(xml: &str, shared: &[String]) -> Result<(Vec<Vec<String>>, bool)> 
     Ok((rows, cut))
 }
 
+/// Relations start at the source part's directory, not at _rels. ZIP names use '/'
+/// on every platform. Keep spelling and escapes intact for the exact member lookup.
+fn office_target(dir: &str, target: &str) -> Option<String> {
+    if target.contains(['\\', ':', '?', '#']) || target.chars().any(char::is_control)
+        || matches!(target.rsplit('/').next(), Some("" | "." | "..")) {
+        return None;
+    }
+    let (mut name, path) = match target.strip_prefix('/') {
+        Some(path) => (String::new(), path),
+        None => (dir.to_owned(), target),
+    };
+    for segment in path.split('/') {
+        match segment {
+            "" => return None,
+            "." => continue,
+            ".." => {
+                if name.is_empty() {
+                    return None;
+                }
+                name.truncate(name.rfind('/').unwrap_or(0));
+            }
+            part => {
+                if !name.is_empty() {
+                    name.push('/');
+                }
+                name.push_str(part);
+            }
+        }
+    }
+    Some(name)
+}
+
 /// The parts of a workbook or a presentation in the order it shows them, each with its name: `list` has one `item` for each, whose `r:id`
 /// the relations beside it turn into a file. The files' own numbers are the order they were made in, with gaps where one was deleted.
 fn office_parts(zip: &mut zip::ZipArchive<std::fs::File>, dir: &str, list: &str, item: &str) -> Option<Vec<(Option<String>, String)>> {
     let rels = zip_text(zip, &format!("{dir}/_rels/{list}.rels"))?;
     let rels = roxmltree::Document::parse(&rels).ok()?;
-    let files: std::collections::HashMap<&str, &str> =
-        rels.descendants().filter(|n| n.tag_name().name() == "Relationship").filter_map(|n| Some((attr(n, "Id")?, attr(n, "Target")?))).collect();
+    let files: std::collections::HashMap<_, _> =
+        rels.descendants().filter(|n| n.tag_name().name() == "Relationship").filter_map(|n| Some((attr(n, "Id")?, n))).collect();
     let list = zip_text(zip, &format!("{dir}/{list}"))?;
     let list = roxmltree::Document::parse(&list).ok()?;
+    let mut matched = false;
     let parts: Vec<_> = list
         .descendants()
         .filter(|n| n.tag_name().name() == item)
         .filter_map(|n| {
             // (the id of the relation has a namespace; a slide has a plain `id` too)
             let id = n.attributes().find(|a| a.name() == "id" && a.namespace().is_some())?.value();
-            let target = *files.get(id)?;
-            Some((attr(n, "name").map(str::to_string), target.strip_prefix('/').map_or_else(|| format!("{dir}/{target}"), str::to_string)))
+            let relation = *files.get(id)?;
+            matched = true;
+            if !matches!(attr(relation, "TargetMode"), None | Some("Internal")) {
+                return None;
+            }
+            let part = office_target(dir, attr(relation, "Target")?)?;
+            Some((attr(n, "name").map(str::to_string), part))
         })
         .collect();
-    (!parts.is_empty()).then_some(parts)
+    // A rejected relation must not bring back a numbered file through the fallback.
+    matched.then_some(parts)
 }
 
 fn xlsx(path: &Path) -> Result<String> {
@@ -1235,6 +1274,94 @@ mod tests {
         );
         let Doc::Markdown(md) = read(&p, Kind::Pptx, &|s| s.to_string()).unwrap() else { panic!() };
         assert_eq!(md, "## 1. dort\n\n## 2. iki\n\n");
+    }
+
+    #[test]
+    fn office_targets_keep_the_workbook_order_after_parent_segments() {
+        let p = tmp("relative-parts.xlsx");
+        zip_of(
+            &p,
+            &[
+                ("xl/workbook.xml", r#"<workbook xmlns:r="r"><sheets><sheet name="First" r:id="a"/><sheet name="Second" r:id="b"/></sheets></workbook>"#),
+                ("xl/_rels/workbook.xml.rels", r#"<Relationships>
+                    <Relationship Id="a" Target="worksheets/sheet2.xml"/>
+                    <Relationship Id="b" Target="../xl/worksheets/sheet1.xml"/>
+                </Relationships>"#),
+                ("xl/worksheets/sheet1.xml", "<worksheet><row><c><v>71</v></c></row></worksheet>"),
+                ("xl/worksheets/sheet2.xml", "<worksheet><row><c><v>42</v></c></row></worksheet>"),
+            ],
+        );
+        assert_eq!(xlsx(&p).unwrap(), "## First\n\n| 42 |\n| --- |\n\n## Second\n\n| 71 |\n| --- |\n\n");
+    }
+
+    #[test]
+    fn office_targets_keep_slide_order_across_relative_and_root_paths() {
+        let p = tmp("relative-parts.pptx");
+        zip_of(
+            &p,
+            &[
+                ("ppt/presentation.xml", r#"<presentation xmlns:r="r"><sldIdLst><sldId id="7" r:id="b"/><sldId id="8" r:id="a"/></sldIdLst></presentation>"#),
+                ("ppt/_rels/presentation.xml.rels", r#"<Relationships>
+                    <Relationship Id="a" Target="./slides/slide1.xml"/>
+                    <Relationship Id="b" Target="/ppt/old/../slides/./slide4.xml"/>
+                </Relationships>"#),
+                ("ppt/slides/slide1.xml", "<sld><p><t>Alpha</t></p></sld>"),
+                ("ppt/slides/slide4.xml", "<sld><p><t>Delta</t></p></sld>"),
+            ],
+        );
+        assert_eq!(pptx(&p).unwrap(), "## 1. Delta\n\n## 2. Alpha\n\n");
+    }
+
+    #[test]
+    fn office_targets_skip_external_and_invalid_parts_without_losing_the_rest() {
+        let p = tmp("mixed-parts.pptx");
+        zip_of(
+            &p,
+            &[
+                ("ppt/presentation.xml", r#"<presentation xmlns:r="r"><sldId r:id="x"/><sldId r:id="y"/><sldId r:id="z"/></presentation>"#),
+                ("ppt/_rels/presentation.xml.rels", r#"<Relationships>
+                    <Relationship Id="x" TargetMode="External" Target="slides/slide1.xml"/>
+                    <Relationship Id="y" Target="../../ppt/slides/slide1.xml"/>
+                    <Relationship Id="z" TargetMode="Internal" Target="slides/./slide3.xml"/>
+                </Relationships>"#),
+                ("ppt/slides/slide1.xml", "<sld><p><t>Wrong</t></p></sld>"),
+                ("ppt/slides/slide3.xml", "<sld><p><t>Right</t></p></sld>"),
+            ],
+        );
+        assert_eq!(pptx(&p).unwrap(), "## 1. Right\n\n");
+    }
+
+    #[test]
+    fn office_targets_rejected_by_the_list_do_not_trigger_numbered_fallback() {
+        let p = tmp("external-only.xlsx");
+        zip_of(
+            &p,
+            &[
+                ("xl/workbook.xml", r#"<workbook xmlns:r="r"><sheet name="Ignored" r:id="a"/></workbook>"#),
+                ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="a" TargetMode="External" Target="worksheets/sheet1.xml"/></Relationships>"#),
+                ("xl/worksheets/sheet1.xml", "<worksheet><row><c><v>99</v></c></row></worksheet>"),
+            ],
+        );
+        assert!(xlsx(&p).is_err());
+    }
+
+    #[test]
+    fn office_targets_resolve_zip_names_only() {
+        for (target, expected) in [
+            ("worksheets/sheet1.xml", "xl/worksheets/sheet1.xml"),
+            ("../Other/./Part.xml", "Other/Part.xml"),
+            ("foo/../bar/a..b.xml", "xl/bar/a..b.xml"),
+            ("/xl/./A%20B.xml", "xl/A%20B.xml"),
+        ] {
+            assert_eq!(office_target("xl", target).as_deref(), Some(expected), "{target}");
+        }
+        for target in [
+            "", ".", "..", "/", "a/", "a/.", "a/..", "../../escape", "/../escape",
+            "//server/x", "a//b", r"dir\file", "file:/x", "https://example.org/x",
+            "a.xml?x", "a.xml#x", "a\0b",
+        ] {
+            assert_eq!(office_target("xl", target), None, "{target:?}");
+        }
     }
 
     #[test]
