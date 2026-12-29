@@ -65,8 +65,10 @@ pub fn volume_set(first: &Path) -> Vec<PathBuf> {
     }
     let old_base = rar_old_base(name).or_else(|| name.to_ascii_lowercase().ends_with(".rar").then(|| &name[..name.len() - 4]));
     if let Some(base) = old_base {
-        let mut out = vec![dir.join(format!("{base}.rar"))];
-        'outer: for letter in ['r', 's'] {
+        // (in capitals as the file asked for has them: where letter case counts, there is no "A.rar" beside an "A.RAR")
+        let capital = name[base.len()..].starts_with(".R");
+        let mut out = vec![dir.join(format!("{base}{}", if capital { ".RAR" } else { ".rar" }))];
+        'outer: for letter in if capital { ['R', 'S'] } else { ['r', 's'] } {
             for i in 0..100u32 {
                 let p = dir.join(format!("{base}.{letter}{i:02}"));
                 if !p.is_file() {
@@ -276,14 +278,14 @@ impl VolumeWriter {
         };
         let mut renamed = 0;
         let mut rename_all = || -> io::Result<()> {
-            // a single part takes the archive's own name, found free at the start
+            // Check the whole set before moving any part. Even a single part can find its name taken since the start (#2241).
             if names.len() > 1 {
                 if let Some((_, taken)) = names.iter().find(|(_, to)| fs::symlink_metadata(to).is_ok()) {
                     return Err(io::Error::new(io::ErrorKind::AlreadyExists, cannot_save(taken)));
                 }
             }
             for (from, to) in &names {
-                fs::rename(from, to).map_err(|e| at_path(e, to))?;
+                crate::rename_new(from, to).map_err(|e| at_path(e, to))?;
                 renamed += 1;
             }
             Ok(())
@@ -375,14 +377,14 @@ fn at_path(e: io::Error, path: &Path) -> io::Error {
 
 /// What tells a file from any other: its device and inode, on Windows its volume and its index there.
 #[cfg(unix)]
-fn file_id(f: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_id(f: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = f.metadata()?;
     Ok((m.dev(), m.ino()))
 }
 
 #[cfg(windows)]
-fn file_id(f: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_id(f: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
@@ -408,6 +410,18 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_rar_named_in_capitals_is_found_as_it_is_written() {
+        let d = tmp("capitals");
+        let files = ["OLD.RAR", "OLD.R00", "OLD.R01", "ONE.RAR", "low.rar", "low.r00"].map(|n| d.join(n));
+        files.iter().for_each(|p| fs::write(p, b"x").unwrap());
+        assert_eq!(volume_set(&files[0]), files[..3]);
+        assert_eq!(volume_set(&files[2]), files[..3]);
+        assert_eq!(volume_set(&files[3]), files[3..4]);
+        assert_eq!(volume_set(&files[5]), files[4..]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// Written in order, back into closed parts (two open at most), begun past the start as 7z begins: the parts hold one file.
@@ -502,6 +516,12 @@ mod tests {
         assert!(w.finish().is_err());
         assert_eq!(names_in(&dir), ["a.zip.002"]);
         assert_eq!(fs::read(dir.join("a.zip.002")).unwrap(), b"older set");
+        let mut single = VolumeWriter::new(&path, 100).unwrap();
+        single.write_all(b"fits").unwrap();
+        fs::write(&path, b"taken").unwrap();
+        assert!(single.finish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"taken");
+        assert_eq!(names_in(&dir), ["a.zip", "a.zip.002"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

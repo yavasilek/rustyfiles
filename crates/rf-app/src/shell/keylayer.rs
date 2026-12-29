@@ -86,7 +86,7 @@ pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
 /// When the hook does see the chord it swallows the key, and Windows never matches the hotkey, so the two never both answer. Windows
 /// 11 gave E, D, R, S and N on 2026-12-27; A, I, X and Tab were held already with no Explorer running (error 1409). Those stay as
 /// they are, and are asked for all the same: another Windows may have them free.
-fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool) -> Vec<(u32, Combo)> {
+fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool, digits: bool) -> Vec<(u32, Combo)> {
     use rf_win::winkey::machine as m;
     if !shell {
         return Vec::new();
@@ -95,6 +95,8 @@ fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications:
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
     v.extend(notifications.then_some((m::VK_N, Combo::Notifications)));
+    // Win+1 .. Win+9 and Win+0, the tenth (the keys '0' to '9')
+    v.extend((0..10u8).filter(|_| digits).map(|n| (0x30 + (u32::from(n) + 1) % 10, Combo::App(n))));
     v
 }
 
@@ -113,7 +115,7 @@ fn hold_backup_chords(chords: &[(u32, Combo)], cx: &mut App) {
         });
         cx.spawn(async move |cx| {
             while let Some(vk) = rx.next().await {
-                let Some((_, combo)) = backup_chords(true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
+                let Some((_, combo)) = backup_chords(true, true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
                 log::info!("keys: a registered hotkey answered (the keyboard hook did not see the chord)");
                 cx.update(|cx| on_posted(Posted::WinCombo(combo), cx));
             }
@@ -425,8 +427,10 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
 
 // ---------------------------------------------------------------- the real actions
 
-/// How long after a tap of the Windows key the window in front is looked at (Windows' Start needs a moment to come up).
+/// How long after a tap of the Windows key the window in front is looked at (Windows' Start needs a moment to come up), and how often
+/// in that time: with one look at the end, a Start that a second press had closed by then was missed.
 const AFTER_TAP_MS: u64 = 700;
+const AFTER_TAP_STEP_MS: u64 = 100;
 
 /// Whether a window's description (`rf_win::window::describe`: handle, program, class, title) is Windows' own Start menu or its
 /// search, which is what a tap of the Windows key opens when nothing holds it shut. Pure.
@@ -457,13 +461,21 @@ impl Actions for GpuiActions<'_> {
         // for each tap that was taken; another window's title is written only when it is Windows' Start.
         self.cx
             .spawn(async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(AFTER_TAP_MS)).await;
-                let front = rf_win::window::describe(rf_win::window::foreground());
-                if is_windows_start(&front) {
-                    log::warn!("start: Windows' own Start is in front {AFTER_TAP_MS} ms after the tap ({front}): the mask key did not keep it shut");
-                } else {
-                    log::info!("start: Windows' own Start is not in front {AFTER_TAP_MS} ms after the tap");
+                let mut last = 0;
+                for ms in (AFTER_TAP_STEP_MS..=AFTER_TAP_MS).step_by(AFTER_TAP_STEP_MS as usize) {
+                    cx.background_executor().timer(std::time::Duration::from_millis(AFTER_TAP_STEP_MS)).await;
+                    // (a window is described only when it is another one than at the last look: that opens its process)
+                    let now = rf_win::window::foreground();
+                    if std::mem::replace(&mut last, now) == now {
+                        continue;
+                    }
+                    let front = rf_win::window::describe(now);
+                    if is_windows_start(&front) {
+                        log::warn!("start: Windows' own Start is in front {ms} ms after the tap ({front}): the mask key did not keep it shut");
+                        return;
+                    }
                 }
+                log::info!("start: Windows' own Start did not come to the front within {AFTER_TAP_MS} ms of the tap");
             })
             .detach();
         done
@@ -806,6 +818,10 @@ pub fn watch(cx: &mut App, role: Role) {
             let flags = cx.update(|cx| cx.try_global::<Settings>().map(ProbeFlags::from_settings).unwrap_or_default());
             let now = cx.background_executor().spawn(async move {
                 let default_fm = rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
+                // (Win+E's twin on the taskbar, which an Explorer that was started again takes back: issue 7365. Not from a test copy)
+                if default_fm && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && rf_win::default_fm::take_taskbar_icon() {
+                    log::info!("default file manager: the File Explorer icon on Windows' taskbar opens rustyfiles");
+                }
                 let hypertask = should_probe_hypertask(flags.hypertask_key) && crate::addons::program("hypertask").is_some();
                 let dock_answers = !should_probe_dock(
                     role,
@@ -930,7 +946,7 @@ fn apply(cx: &mut App, role: Role) {
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let answers = cx.global::<KeysHost>().shared.is_some() && !cx.global::<KeysHost>().log_only;
     let dock_shell = combos && dock_enabled && answers;
-    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes), cx);
+    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes, digits_wanted(role, win, dock_enabled, leave_digits)), cx);
     let host = cx.global_mut::<KeysHost>();
     let Some(shared) = &host.shared else { return };
     shared.set_combos(combos);
@@ -1610,12 +1626,13 @@ mod tests {
     fn the_registered_chords_are_held_only_as_the_shell_and_only_for_what_we_answer() {
         use super::backup_chords;
         use rf_win::winkey::Combo;
-        assert!(backup_chords(false, true, true, true).is_empty(), "beside Explorer they are Explorer's");
+        assert!(backup_chords(false, true, true, true, true).is_empty(), "beside Explorer they are Explorer's");
         let has = |v: &[(u32, Combo)], c| v.iter().any(|x| x.1 == c);
-        let some = backup_chords(true, false, true, false);
+        let some = backup_chords(true, false, true, false, false);
         assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer));
-        assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search));
-        let all = backup_chords(true, true, true, true);
+        assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search) && !has(&some, Combo::App(0)));
+        let all = backup_chords(true, true, true, true, true);
+        assert!(all.contains(&(0x31, Combo::App(0))) && all.contains(&(0x39, Combo::App(8))) && all.contains(&(0x30, Combo::App(9))), "Win+0 is the tenth app");
         let mut keys: Vec<u32> = all.iter().map(|c| c.0).collect();
         keys.sort();
         keys.dedup();

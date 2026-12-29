@@ -39,6 +39,7 @@ mod convert_documents;
 mod aliases;
 mod app_icon;
 mod background;
+mod background_picture;
 mod cut_marks;
 pub mod bench;
 mod bench_view;
@@ -167,6 +168,8 @@ mod suggest;
 mod notices;
 mod settings_view;
 mod share;
+#[cfg(windows)]
+mod explorer_entry;
 #[cfg(windows)]
 mod taskbar_pin;
 #[cfg(windows)]
@@ -817,6 +820,16 @@ fn open_main_window_in_front_with_start(
     cx: &mut App,
 ) -> Option<rf_win::switcher::activate::Outcome> {
     let (handle, ws) = open_main_window_handle(start, None, bounds, cx)?;
+    if cfg!(target_os = "linux") {
+        // Linux has no Win32 HWND (hwnd_of is 0): returning None here made the second launch's hand-over
+        // answer "no" even though this window had just opened. The sender then retried and started its
+        // own instance, opening several windows. Raise this window with GPUI instead and report success.
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+            window.on_next_frame(move |window, cx| ws.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        });
+        return Some(rf_win::switcher::activate::Outcome::Gone);
+    }
     let hwnd = handle.update(cx, |_, window, _| look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
     let outcome = rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
     let _ = handle.update(cx, |_, window, _| {
@@ -903,7 +916,12 @@ fn open_main_window_handle(
         app_id: Some(installer::window_app_id().into()),
         ..rf_ui::title_bar::window_options()
     };
-    match rf_ui::root::open(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
+    match rf_ui::root::open(options, cx, move |window, cx| {
+        // Pickers also create a Workspace, but only a main window can answer the Dock's File Explorer button (6700).
+        #[cfg(windows)]
+        rf_win::window::mark_file_manager(look::window::hwnd_of(window));
+        cx.new(|cx| Workspace::new(start, ipc, window, cx))
+    }) {
         Ok((handle, ws)) => {
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
             whats_new::offer(cx);
@@ -944,12 +962,21 @@ mod main_window_min_size_tests {
     }
 }
 
+/// Copy/move/delete operations under way (an app or file the quick search is still starting counts as running work).
+fn running_work(cx: &App) -> usize {
+    cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching()
+}
+
+/// No window open and nothing under way: the process can end without the user losing anything (issue 7293).
+#[cfg(target_os = "linux")]
+fn idle_in_background(cx: &App) -> bool {
+    !workspace::any_main_window(cx) && !shell::desktop::window_open(cx) && running_work(cx) == 0
+}
+
 /// Quits now, or once running copy/move/delete operations finish (closing the window must not
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
-    // (an app or file the quick search is still starting counts as running work)
-    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
-    if running(cx) == 0 {
+    if running_work(cx) == 0 {
         save_and_quit(cx);
         return;
     }
@@ -959,7 +986,7 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
             if workspace::any_main_window(cx) {
                 return Some(false);
             }
-            (running(cx) == 0).then_some(true)
+            (running_work(cx) == 0).then_some(true)
         });
         match done {
             Some(true) => {
@@ -1300,7 +1327,7 @@ mod elevated_handoff_tests {
 
 /// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as
 /// the next argument), or `--select <file>` / `--select=<file>` (issue 848). Quotes and spaces around the path are dropped.
-/// Decodes a `file://` URI (as passed by desktop `%U` launchers, `xdg-open`, and browsers on Linux)
+/// Decodes a `file://` URI (as passed by desktop launchers and browsers)
 /// into a local filesystem path; non-`file://` arguments are returned unchanged.
 fn decode_file_uri_arg(s: &str) -> String {
     let Some(rest) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &s[7..]) else {
@@ -1326,6 +1353,11 @@ fn decode_file_uri_arg(s: &str) -> String {
         }
         out.push(bytes[i]);
         i += 1;
+    }
+    // In file:///C:/... the slash before the drive belongs to the URI. Keeping it makes the path relative on Windows.
+    #[cfg(windows)]
+    if matches!(out.as_slice(), [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        out.remove(0);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -1379,6 +1411,20 @@ mod select_arg_tests {
         super::select_arg(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn local_file_uris_name_an_absolute_windows_path() {
+        use std::path::Path;
+        let selected = sel(&["--select", "file:///C:/My%20Files/a.txt"]).unwrap();
+        assert!(Path::new(&selected).is_absolute(), "{selected}");
+        assert_eq!(Path::new(&selected), Path::new(r"C:\My Files\a.txt"));
+        assert_eq!(sel(&["--select=FILE://localhost/C%3A/My%20Files/a.txt"]), Some(selected));
+        assert_eq!(super::decode_file_uri_arg("file:///d:/"), "d:/");
+        assert_eq!(super::decode_file_uri_arg("file:///data/a%20b"), "/data/a b");
+        assert_eq!(super::decode_file_uri_arg("file://server/share"), "file://server/share");
+        assert_eq!(super::decode_file_uri_arg("file:///C:relative"), "/C:relative");
+    }
+
     #[test]
     fn explorers_select_and_the_dashed_form_name_the_same_file() {
         let want = Some(r"C:\work\a b.txt".to_string());
@@ -1395,6 +1441,36 @@ mod select_arg_tests {
     }
 }
 
+/// Whether a launch argument that no option of ours took is a mistyped one, and not a file or folder whose name starts that way.
+/// Explorer's own switches (`/select,`, `/e,`) begin with a slash or one dash and still go to Explorer.
+fn unknown_option(arg: &str, there: impl Fn(&std::path::Path) -> bool) -> bool {
+    arg.starts_with("--") && !there(std::path::Path::new(arg))
+}
+
+/// Names the option where the caller can read it, as `rustyfiles convert` does; in a message box when there is no terminal (a
+/// shortcut, Win+R).
+fn tell_unknown_option(arg: &str) {
+    if !state_api::write_out(&format!("unknown option: {arg}")) {
+        crate::i18n::set(settings::Settings::load_readonly().map_or(crate::i18n::Lang::System, |s| s.language));
+        rf_win::single_instance::notice("rustyfiles", &format!("{} {arg}", t!("Bilinmeyen seçenek:")));
+    }
+}
+
+#[cfg(test)]
+mod unknown_option_tests {
+    use super::unknown_option;
+
+    #[test]
+    fn only_a_dashed_word_that_is_no_file_or_folder_is_an_unknown_option() {
+        assert!(unknown_option("--whatever", |_| false));
+        assert!(unknown_option("--whatever=1", |_| false));
+        assert!(!unknown_option("--a folder", |p| p == std::path::Path::new("--a folder")), "a folder of that name");
+        for a in [r"/select,D:\a.txt", r"-select,D:\a.txt", r"/e,D:\", r"/root,D:\", "shell:Downloads", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"D:\--gone", "gone"] {
+            assert!(!unknown_option(a, |_| false), "{a:?}");
+        }
+    }
+}
+
 /// `Path::is_dir` with a time limit (it can block for the SMB timeout on an offline share).
 pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1402,6 +1478,11 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
         let _ = tx.send(p.is_dir());
     });
     rx.recv_timeout(limit).ok()
+}
+
+/// A launcher can pass a file URI for every folder (issue 125). Decode the later ones just like the first, before checking the disk.
+fn folder_launch_arg(arg: &str) -> String {
+    full_launch_path(&decode_file_uri_arg(arg.trim().trim_matches('"')))
 }
 
 /// Paths checked for being folders side by side, against one deadline: shares that do not answer cost the limit once, not each.
@@ -1445,6 +1526,13 @@ impl FolderChecks {
 mod folder_checks_tests {
     use super::FolderChecks;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn extra_folder_arguments_decode_file_uris_once_and_keep_plain_paths() {
+        let paths = [r#""file:///tmp/Second%20folder""#, "/tmp/literal%20name", "file://localhost/tmp/Third%2520folder"];
+        let paths = paths.map(super::folder_launch_arg);
+        assert_eq!(paths, ["/tmp/Second folder", "/tmp/literal%20name", "/tmp/Third%20folder"]);
+    }
 
     /// "slow…" paths answer after 10 s, as a share whose server is gone does; "…dir" ones are folders.
     fn fake_is_dir(p: &std::path::Path) -> bool {
@@ -1513,6 +1601,8 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
 }
 
 pub fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rf_win::memory::configure_heap();
     // (a Dock started in a process group of its own passed "Ctrl+C off" on to every cmd it opened, issue 3318)
     #[cfg(windows)]
     rf_win::shell_switch::allow_ctrl_c();
@@ -1555,6 +1645,11 @@ pub fn main() {
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process
     // or of anything this process starts (`rf_win::ownfolder`). Before everything else, so that every child inherits the way out.
     rf_win::ownfolder::leave();
+    // `--menu-ask <class id> <kind> <path>…`: one right-click menu extension asked in a process of its own (see rf_win::menuskip)
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == rf_win::menuskip::ARG) {
+        rf_win::menuskip::helper_main();
+    }
     // `--open-with-folder <file> <property> <1|0>`: a file opened in a packaged app with its folder, from a process that ends at once
     // (see rf_win::neighbours::launch)
     if std::env::args().nth(1).as_deref() == Some(rf_win::neighbours::ARG) {
@@ -1747,7 +1842,7 @@ pub fn main() {
             let later = std::env::args()
                 .enumerate()
                 .skip(2)
-                .map(|(i, x)| (i, full_launch_path(&decode_file_uri_arg(x.trim().trim_matches('"')))))
+                .map(|(i, x)| (i, folder_launch_arg(&x)))
                 .find(|(_, x)| !x.is_empty() && !x.starts_with("--") && is_dir_bounded(PathBuf::from(x), std::time::Duration::from_secs(2)) == Some(true));
             match later {
                 Some((i, x)) => {
@@ -1826,6 +1921,13 @@ pub fn main() {
             };
             // a browsable archive (DirectLook's "rustyfiles'ta aç") opens like a folder, here
             let archive = !cloud && !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
+            // Every option of ours was taken out above, and Explorer has none with two dashes: handed to it, a mistyped one opened
+            // Explorer, and the same one again within 5 s (`forwarded_recently`) a window of ours at a place that is not there (issue 5696)
+            if is_dir == Some(false) && !archive && unknown_option(&arg, |p| p.exists()) {
+                log::warn!("unknown option: {arg}");
+                tell_unknown_option(&arg);
+                std::process::exit(2);
+            }
             if is_dir == Some(false) && !archive {
                 #[cfg(windows)]
                 {
@@ -1897,6 +1999,8 @@ pub fn main() {
                 if rf_win::default_fm::add_archives(&me.display().to_string(), rf_win::default_fm::CLASSES) {
                     log::warn!("default file manager: archive registration updated");
                 }
+                #[cfg(windows)]
+                rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
@@ -1929,7 +2033,7 @@ pub fn main() {
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
         std::env::args()
             .skip(first_taken + 1)
-            .map(|a| full_launch_path(a.trim().trim_matches('"')))
+            .map(|a| folder_launch_arg(&a))
             .filter(|a| !a.is_empty() && !a.starts_with("--"))
             .collect()
     } else {
@@ -2373,6 +2477,14 @@ pub fn main() {
             use futures::StreamExt;
             while let Some((msg, ack)) = launch_rx.next().await {
                 rf_win::handover::trace("first: acting on a request");
+                #[cfg(target_os = "linux")]
+                if rf_win::handover::program_replaced() && cx.update(|cx| idle_in_background(cx)) {
+                    rf_win::handover::trace("first: the program was replaced by another version, leaving the request to it");
+                    ack.until_the_end();
+                    cx.update(save_and_quit);
+                    // (not `break`: that drops the launches still in the queue, and a dropped one is told "ok")
+                    continue;
+                }
                 cx.update(|cx| {
                     workspace::route_ipc_with_ack(msg, cx, move |shown, cx| {
                         // (no window could be made: the second launch is told, and shows the folder itself)

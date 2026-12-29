@@ -1549,12 +1549,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
     }
 
-    private static func describe(_ error: Error, at url: URL) -> (text: String, needsAccess: Bool) {
+    nonisolated static func describe(_ error: Error, at url: URL) -> (text: String, needsAccess: Bool) {
         let name = FileManager.default.displayName(atPath: url.path)
         switch error as? FsError {
         case .NotFound:
             return (String(localized: "“\(name)” can’t be found."), false)
         case .PermissionDenied:
+            return (String(localized: "Your account doesn’t have permission to open “\(name)”."), false)
+        case .PrivacyDenied:
             return (String(localized: "rustyfiles can’t open “\(name)” because it doesn’t have permission. You can give it access in System Settings › Privacy & Security › Full Disk Access."), true)
         default:
             return (String(localized: "“\(name)” can’t be opened: \(error.localizedDescription)"), false)
@@ -1590,6 +1592,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         sidebar.selectedURL = tab.url
     }
 
+    /// Whether a folder on the way to `url` can't be searched: `url` may exist, and going there says what is wrong.
+    static func isOutOfReach(_ url: URL) -> Bool {
+        access(url.path, F_OK) != 0 && (errno == EACCES || errno == EPERM)
+    }
+
     private func submitPath(_ text: String) {
         // "home" is the Home page, as on Windows
         if text.trimmingCharacters(in: .whitespaces).lowercased() == "home" { return goHome(nil) }
@@ -1607,6 +1614,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             // Files › Run programs from the address bar
             if AppSettings.addressCommands, !tab.isPage, AddressCommand.run(text, in: tab.url) { return }
+            if Self.isOutOfReach(url) { return navigate(to: url) }
             showError(String(localized: "“\(text)” can’t be found."))
             return
         }
@@ -1761,6 +1769,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func newFolder(_ sender: Any?) { list.newFolder() }
     @objc func cut(_ sender: Any?) { list.cutItems() }
     @objc func copy(_ sender: Any?) { list.copyItems() }
+    /// The path of every selected item on the clipboard, one path per line (issue 7162).
+    @objc func copyItemPath(_ sender: Any?) {
+        let urls = list.selectedURLs
+        if !urls.isEmpty { MenuActions.copyPaths(urls) }
+    }
     @objc func paste(_ sender: Any?) { list.pasteItems() }
     @objc func moveItemsHere(_ sender: Any?) { list.pasteItems(forceMove: true) }
     @objc func duplicate(_ sender: Any?) { list.duplicateSelected() }
@@ -1828,7 +1841,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(goForward(_:)): return !tab.forward.isEmpty
         case #selector(goUp(_:)): return tab.url.path != "/"
         case #selector(showPackageContents(_:)): return list.selectedPackageURL != nil
-        case #selector(openSelection(_:)), #selector(cut(_:)), #selector(BrowserWindowController.copy(_:) as (BrowserWindowController) -> (Any?) -> Void), #selector(moveToTrash(_:)),
+        case #selector(openSelection(_:)), #selector(cut(_:)), #selector(BrowserWindowController.copy(_:) as (BrowserWindowController) -> (Any?) -> Void), #selector(copyItemPath(_:)), #selector(moveToTrash(_:)),
             #selector(toggleQuickLook(_:)):
             return selected
         case #selector(rename(_:)): return !list.selectedNames.isEmpty && (list.archiveIsNil || list.archiveEditable)

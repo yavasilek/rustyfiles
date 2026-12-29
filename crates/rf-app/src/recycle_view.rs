@@ -735,7 +735,8 @@ impl RecycleView {
         cx.notify();
     }
 
-    fn run(&mut self, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+    /// `f` gives back the folders it restored: their pins come back too.
+    fn run(&mut self, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<Vec<std::path::PathBuf>> + Send + 'static) {
         self.activity.busy = true;
         let work = cx.background_spawn(async move {
             rf_win::shell::ensure_com();
@@ -744,9 +745,12 @@ impl RecycleView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |v, cx| {
-                if let Err(e) = result {
-                    log::warn!("recycle: {e:#}");
-                    v.status = Some((e.to_string(), true));
+                match result {
+                    Ok(folders) => crate::places::pins_return(cx, &folders),
+                    Err(e) => {
+                        log::warn!("recycle: {e:#}");
+                        v.status = Some((e.to_string(), true));
+                    }
                 }
                 v.activity.busy = false;
                 v.reload(cx);
@@ -764,7 +768,7 @@ impl RecycleView {
         let items: Vec<RecycleItem> = rf_core::recycle_bin::command_targets(&self.order, &self.selected).into_iter().filter_map(|i| self.items.get(i).cloned()).collect();
         if !items.is_empty() {
             self.status = None;
-            self.run(cx, move || rf_win::recycle::restore(&items));
+            self.run(cx, move || rf_win::recycle::restore(&items).map(|()| crate::places::back_from_bin(&items)));
         }
     }
 
@@ -859,7 +863,8 @@ impl RecycleView {
                 if v.activity.blocked() {
                     return;
                 }
-                v.status = None;
+                // (issue 6976: busy only greys the buttons, so say what is happening until the report replaces it)
+                v.status = Some((t!("Geri Dönüşüm Kutusu boşaltılıyor…").to_string(), false));
                 v.activity.busy = true;
                 // (asked already: no Windows dialog, no progress window; verify counts before/after off the UI thread, issue 5160)
                 let work = cx.background_spawn(async move {
@@ -956,13 +961,18 @@ impl RecycleView {
         cx.notify();
     }
 
+    pub(crate) fn settings_dialog(&self) -> Option<Entity<BinSettingsDialog>> {
+        self.settings.clone()
+    }
+
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             return;
         }
         let store: Store = std::sync::Arc::new(rf_win::recycle_settings::SystemBinSettings);
+        let restore = window.focused(cx);
         let dlg = cx.new(|cx| BinSettingsDialog::new(store, window, cx));
-        self._settings_sub = Some(cx.subscribe_in(&dlg, window, |this, _, ev: &BinDialogEvent, window, cx| {
+        self._settings_sub = Some(cx.subscribe_in(&dlg, window, move |this, _, ev: &BinDialogEvent, window, cx| {
             let BinDialogEvent::Closed(saved) = ev;
             this.settings = None;
             this.status = match saved {
@@ -970,7 +980,10 @@ impl RecycleView {
                 Some(rf_core::recycle_bin::SaveOutcome::Unchanged) => Some((t!("Ayarlarda değişiklik yok").to_string(), false)),
                 None => this.status.take(),
             };
-            window.focus(&this.focus, cx);
+            // A save can finish after another program opened a tab in front of this one.
+            if this.focus.is_rendered(window) {
+                window.focus(restore.as_ref().filter(|h| h.is_rendered(window)).unwrap_or(&this.focus), cx);
+            }
             cx.notify();
         }));
         self.settings = Some(dlg);
@@ -1452,7 +1465,7 @@ impl Render for RecycleView {
                                         }
                                     }),
                                 )
-                                .child(name_cell(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&it.name)), this.name_width))
+                                .child(name_cell(crate::rtl::cut_name(div().overflow_hidden().whitespace_nowrap(), crate::rtl::display_text(&it.name)), this.name_width))
                                 .child(
                                     div()
                                         .w(px(this.location_width))
@@ -1679,7 +1692,6 @@ impl Render for RecycleView {
                     })
                     .into_any_element()
             })
-            .children(self.settings.clone())
     }
 }
 

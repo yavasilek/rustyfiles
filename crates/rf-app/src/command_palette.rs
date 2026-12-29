@@ -121,6 +121,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Bölmeyi üst üste böl", "", L::Rows2, SplitPaneStacked),
         cmd!("Etkin bölmeyi kapat", "Ctrl+Shift+W", L::X, CloseActivePane),
         cmd!("Klasörü diğer panelde göster", "", L::Columns2, ShowInOtherPane),
+        cmd!("Seçili klasörü diğer panelde aç", "", L::Columns2, OpenSelectedInOtherPane),
         cmd!("Önizleme paneli", "Alt+P", L::PanelRight, TogglePreview),
         cmd!("Kenar çubuğu", "Ctrl+B", L::PanelLeft, ToggleSidebar),
         cmd!("Terminalde aç", "Ctrl+Shift+`", L::SquareTerminal, OpenTerminal),
@@ -291,7 +292,7 @@ pub(crate) fn score(label: &str, q: &str) -> Option<i32> {
 
 fn as_path(q: &str) -> Option<PathBuf> {
     let t = q.trim().trim_matches('"');
-    let looks = t.len() >= 2 && (t.as_bytes()[1] == b':' || t.starts_with("\\\\") || t.starts_with('%'));
+    let looks = t.len() >= 2 && (t.as_bytes()[1] == b':' || t.starts_with("\\\\") || t.starts_with('%')) || crate::quick_jump::is_unix_path(t);
     looks.then(|| PathBuf::from(t))
 }
 
@@ -658,5 +659,6 @@ mod tests {
         assert!(score("Yeni klasör", "xyz").is_none());
         assert_eq!(as_path(r"C:\Windows"), Some(PathBuf::from(r"C:\Windows")));
         assert!(as_path("yeni").is_none());
+        assert_eq!(as_path("~/Downloads").is_some(), cfg!(not(windows)));
     }
 }
