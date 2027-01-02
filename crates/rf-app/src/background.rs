@@ -48,9 +48,9 @@ pub static DIRECTLOOK_PROCESS: AtomicBool = AtomicBool::new(false);
 /// hotkey, and does not start or stop the dock itself.
 pub static DOCK_PROCESS: AtomicBool = AtomicBool::new(false);
 
-/// This process is a one-shot window opened beside an already running elevated instance (issue 2591):
-/// it owns no tray icon, does not stay in the background when closed, and leaves machine-wide
-/// services (Dock, DirectLook, Explorer catch, handover/search pipes) to the elevated instance.
+/// This process is a one-shot window opened beside an already running instance it cannot hand over to, an elevated one (issue
+/// 2591) or one that does not answer: it owns no tray icon, does not stay in the background when closed, and leaves machine-wide
+/// services (Dock, DirectLook, Explorer catch, name index, handover/search pipes) to that instance.
 pub static ONE_SHOT_PROCESS: AtomicBool = AtomicBool::new(false);
 
 /// A process that only helps the main rustyfiles (DirectLook, the dock) and must leave the machine-wide things to it.
@@ -58,7 +58,7 @@ pub fn side_process() -> bool {
     DIRECTLOOK_PROCESS.load(Ordering::Relaxed) || DOCK_PROCESS.load(Ordering::Relaxed)
 }
 
-/// True when this process is a one-shot window opened beside an elevated instance.
+/// True when this process is a one-shot window opened beside an instance it cannot reach.
 pub fn one_shot() -> bool {
     ONE_SHOT_PROCESS.load(Ordering::Relaxed)
 }
@@ -193,9 +193,7 @@ pub fn quit_all(cx: &mut App) {
     #[cfg(windows)]
     if crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Quit, cx) { return; }
     QUITTING.store(true, Ordering::Relaxed);
-    if rf_win::engine_guard::shell_present() {
-        crate::dock::control::stop_now();
-    }
+    crate::dock::control::stop_now();
     // (sent here and now, not from a thread of its own: this process is about to end). Not when DirectLook has work of its own, the
     // Space key in Explorer and on the desktop (issue 681: after an Exit, Space in Explorer no longer worked until the next sign-in).
     if !crate::look::config::LookSettings::load().stays_alone() {
@@ -224,6 +222,7 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         return;
     }
     let Some((title, phase, took)) = ops.read(cx).summary(id) else { return };
+    let skipped = ops.read(cx).all_skipped(id);
     if took < NOTIFY_AFTER {
         return;
     }
@@ -232,6 +231,8 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
     // with the notification, which sounds itself.
     if sound && !toast {
         match phase {
+            // (everything was skipped: nothing arrived that a chime could announce, issue 8970)
+            OpPhase::Done if skipped.is_some() => {}
             OpPhase::Done => rf_win::sound::notify(),
             OpPhase::Failed(_) => rf_win::sound::error(),
             OpPhase::Cancelled | OpPhase::Running => {}
@@ -241,7 +242,8 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         return;
     }
     let (head, body) = match phase {
-        OpPhase::Done => (t!("İşlem tamamlandı"), title),
+        // the time counts the wait for the answer too, so a skipped file's question alone can make it long (issue 8970)
+        OpPhase::Done => (skipped.as_deref().unwrap_or(t!("İşlem tamamlandı")), title),
         OpPhase::Failed(e) => (t!("İşlem başarısız oldu"), format!("{title}\n{e}")),
         OpPhase::Cancelled | OpPhase::Running => return,
     };

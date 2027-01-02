@@ -14,14 +14,18 @@
 //!   has no overlays (High performance, Ultimate) answers the reading with an error or an all-zero GUID over a known actual
 //!   overlay, and the button is left out too.
 
-use std::sync::Mutex;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HMODULE, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
 use windows::core::{GUID, s, w};
+
+use super::Subscription;
 
 // ------------------------------------------------------------------ dark mode
 
@@ -158,8 +162,43 @@ pub fn mode_from(effective: &GUID, actual: &GUID) -> Option<PowerMode> {
     }
 }
 
-/// The power mode now; `None` where Windows has none to tell (see the module docs).
+/// The power mode now; `None` where Windows has none to tell (see the module docs). Where no mode is set, the active plan tells:
+/// the classic "High performance" and "Power saver" plans have no modes, and the button said "balanced" over them (a Discord
+/// report from Windows 10, 2027-01-01).
 pub fn power_mode() -> Option<PowerMode> {
+    let mode = overlay_mode()?;
+    Some(if mode == PowerMode::Balanced { mode_of_plan(plan_kind(&active_plan())) } else { mode })
+}
+
+/// What a plan is when no mode is set over it, from its kind: 0 is a power saver, 1 a high performance plan (Ultimate Performance
+/// too), 2 a balanced one. Pure.
+fn mode_of_plan(kind: Option<u32>) -> PowerMode {
+    match kind {
+        Some(0) => PowerMode::Efficiency,
+        Some(1) => PowerMode::Performance,
+        _ => PowerMode::Balanced,
+    }
+}
+
+/// The kind a plan names itself (its "personality"). A copy of a plan has an id of its own and keeps the kind.
+fn plan_kind(plan: &str) -> Option<u32> {
+    type ReadAc = unsafe extern "system" fn(*const core::ffi::c_void, *const GUID, *const GUID, *const GUID, *mut u32) -> u32;
+    const NO_SUBGROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
+    const PERSONALITY: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+    let plan = GUID::from_u128(u128::from_str_radix(&plan.trim_matches(['{', '}']).replace('-', ""), 16).ok()?);
+    let mut kind = 0u32;
+    let code = unsafe {
+        let lib: HMODULE = crate::load_system_dll(w!("powrprof.dll")).ok()?;
+        let f = GetProcAddress(lib, s!("PowerReadACValueIndex"))?;
+        // SAFETY: the documented signature: the root key (null), three GUIDs and the value to fill
+        let read = std::mem::transmute::<unsafe extern "system" fn() -> isize, ReadAc>(f);
+        read(std::ptr::null(), &plan, &NO_SUBGROUP, &PERSONALITY, &mut kind)
+    };
+    (code == 0).then_some(kind)
+}
+
+/// The mode Windows keeps over the plan, whatever the plan itself is.
+fn overlay_mode() -> Option<PowerMode> {
     let read = overlay_call(s!("PowerGetEffectiveOverlayScheme"))?;
     let mut overlay = GUID::zeroed();
     if unsafe { read(&mut overlay) } != 0 {
@@ -182,12 +221,156 @@ pub fn set_power_mode(mode: PowerMode) -> bool {
     let code = unsafe { write(&mut overlay) };
     if code != 0 {
         log::warn!("power mode: Windows did not take {mode:?} ({code})");
+        return false;
     }
-    code == 0
+    if mode != PowerMode::Balanced && !stayed(&active_plan(), overlay_mode()) {
+        // WHY (issue 8027): a plan with no modes (Ultimate Performance) takes the call and works as before. The mode stayed
+        // stored over it, which reads as "no mode to show": the button left the panel for good, restarts included.
+        let mut none = GUID::zeroed();
+        let code = unsafe { write(&mut none) };
+        log::warn!("power mode: the active plan has no power modes; {mode:?} was taken back ({code})");
+        return false;
+    }
+    true
+}
+
+const BALANCED_PLAN: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+
+/// Whether a mode just asked for stands: always on the Balanced plan (where the modes belong), elsewhere only when there is
+/// still a mode to read afterwards. Pure.
+fn stayed(plan: &str, after: Option<PowerMode>) -> bool {
+    plan.eq_ignore_ascii_case(BALANCED_PLAN) || after.is_some()
+}
+
+/// The active power plan's id as Windows keeps it; empty when it cannot be read.
+fn active_plan() -> String {
+    windows_registry::LOCAL_MACHINE
+        .open(r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes")
+        .ok()
+        .and_then(|k| k.get_string("ActivePowerScheme").ok())
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ Night light, Do not disturb, Airplane mode (read-only)
+
+const NIGHT_LIGHT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
+const QUIET_HOURS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.donotdisturb.quiethourssettings";
+const AIRPLANE_KEY: &str = r"SYSTEM\CurrentControlSet\Control\RadioManagement\SystemRadioState";
+
+/// Whether Windows' CloudStore Night light state record says Night light is on. Pure.
+pub fn night_light_from_bytes(data: &[u8]) -> bool {
+    data.len() >= 25
+        && data[..4] == [0x43, 0x42, 0x01, 0x00]
+        && data[18] == 0x15
+        && data[19..23] == [0x43, 0x42, 0x01, 0x00]
+        && data[23] == 0x10
+        && data[24] == 0x00
+}
+
+/// Whether Windows Night light is currently on (read-only).
+pub fn is_night_light() -> bool {
+    let Ok(key) = windows_registry::CURRENT_USER.open(NIGHT_LIGHT_KEY) else { return false };
+    let Ok(raw) = key.get_value("Data") else { return false };
+    night_light_from_bytes(&raw)
+}
+
+/// Whether Windows Do not disturb (quiet hours) is currently on (read-only).
+pub fn is_focus() -> bool {
+    !crate::toasts::mute::banners_enabled()
+}
+
+/// Whether Windows Airplane mode is currently on (read-only).
+pub fn is_airplane() -> bool {
+    windows_registry::LOCAL_MACHINE.open(AIRPLANE_KEY).ok().and_then(|k| k.get_u32("").ok()) == Some(1)
+}
+
+/// Snapshot of the Windows states reflected by the Control Centre's quick buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SystemToggles {
+    pub dark: bool,
+    pub power: Option<PowerMode>,
+    pub night_light: bool,
+    pub focus: bool,
+    pub airplane: bool,
+}
+
+/// Reads all quick-button system states once (blocks briefly; call off the UI thread).
+pub fn read_all() -> SystemToggles {
+    SystemToggles {
+        dark: is_dark(),
+        power: power_mode(),
+        night_light: is_night_light(),
+        focus: is_focus(),
+        airplane: is_airplane(),
+    }
+}
+
+enum ToggleMsg {
+    Read,
+    Quit,
+}
+
+/// Watches Dark mode, Night light, Airplane mode, Do not disturb and Power mode while the Control Centre is open.
+/// Registry keys trigger an immediate re-read via `RegNotifyChangeKeyValue`, with a 2 s fallback for power overlay and COM quiet hours.
+pub fn subscribe(callback: impl Fn(&SystemToggles) + Send + Sync + 'static) -> Subscription {
+    let (tx, rx) = channel::<ToggleMsg>();
+    let wake = tx.clone();
+    let spawned = std::thread::Builder::new().name("rf-toggles".into()).spawn(move || {
+        let _reg = crate::desktop::regnotify::watch_hive_keys(
+            &[
+                (HKEY_CURRENT_USER, PERSONALIZE),
+                (HKEY_CURRENT_USER, NIGHT_LIGHT_KEY),
+                (HKEY_CURRENT_USER, QUIET_HOURS_KEY),
+                (HKEY_LOCAL_MACHINE, AIRPLANE_KEY),
+            ],
+            true,
+            Arc::new(move |_| {
+                let _ = wake.send(ToggleMsg::Read);
+            }),
+        );
+        let mut shown: Option<SystemToggles> = None;
+        let mut read_and_tell = |shown: &mut Option<SystemToggles>| {
+            let now = read_all();
+            if shown.as_ref() != Some(&now) {
+                callback(&now);
+                *shown = Some(now);
+            }
+        };
+        read_and_tell(&mut shown);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(ToggleMsg::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(ToggleMsg::Read) => {
+                    // coalesce rapid multi-value registry writes (such as dark mode writing both theme keys)
+                    while let Ok(msg) = rx.recv_timeout(Duration::from_millis(50)) {
+                        if matches!(msg, ToggleMsg::Quit) {
+                            return;
+                        }
+                    }
+                    read_and_tell(&mut shown);
+                }
+                Err(RecvTimeoutError::Timeout) => read_and_tell(&mut shown),
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("toggles: the thread did not start: {e}");
+    }
+    Subscription::new(move || {
+        let _ = tx.send(ToggleMsg::Quit);
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mode_a_plan_cannot_hold_is_not_taken_as_set() {
+        let ultimate = "0e3dc9bb-8e5b-4ebb-941e-a708c6165f28";
+        assert!(!super::stayed(ultimate, None));
+        assert!(super::stayed(ultimate, Some(super::PowerMode::Performance)), "a maker's plan that has modes");
+        assert!(super::stayed("381B4222-F694-41F0-9685-FF5BB260DF2E", None));
+    }
+
     use super::*;
 
     #[test]
@@ -227,6 +410,23 @@ mod tests {
         assert_eq!(seen, [PowerMode::Performance, PowerMode::Efficiency, PowerMode::Balanced]);
     }
 
+    /// The High performance plan was shown as "balanced" (a Discord report, 2027-01-01): without a mode the plan's own kind tells.
+    #[test]
+    fn a_plan_without_modes_is_shown_as_what_it_is() {
+        use super::{BALANCED_PLAN, PowerMode, mode_of_plan, plan_kind};
+        assert_eq!(mode_of_plan(Some(1)), PowerMode::Performance);
+        assert_eq!(mode_of_plan(Some(0)), PowerMode::Efficiency);
+        assert_eq!(mode_of_plan(Some(2)), PowerMode::Balanced);
+        assert_eq!(mode_of_plan(None), PowerMode::Balanced);
+        assert_eq!(plan_kind(""), None);
+        // (a PC may have taken a plan away: only an answer is checked)
+        for (plan, kind) in [(BALANCED_PLAN, 2), ("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", 1), ("a1841308-3541-4fab-bc81-f71556f20b4a", 0)] {
+            let read = plan_kind(plan);
+            println!("{plan}: {read:?}");
+            assert!(read.is_none_or(|k| k == kind), "{plan}: {read:?}");
+        }
+    }
+
     #[test]
     fn an_overlay_less_plan_is_not_read_as_balanced() {
         // #5451: effective zero over an actual performance overlay (Ultimate Performance) leaves the button out
@@ -236,6 +436,24 @@ mod tests {
         assert_eq!(mode_from(&GUID::zeroed(), &GUID::zeroed()), Some(PowerMode::Balanced));
         assert_eq!(mode_from(&PERFORMANCE, &PERFORMANCE), Some(PowerMode::Performance));
         assert_eq!(mode_from(&EFFICIENCY, &PERFORMANCE), Some(PowerMode::Efficiency));
+    }
+
+    #[test]
+    fn night_light_state_parses_windows_cloudstore_records() {
+        let off = [
+            0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0xD3, 0x9E, 0x88, 0xD9, 0x06, 0x2A,
+            0x2B, 0x0E, 0x13, 0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A, 0x02, 0xC6, 0x14, 0xB2, 0xF1, 0x9A, 0x9B,
+            0xB7, 0xA2, 0xE3, 0xEE, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let on = [
+            0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0xD3, 0x9E, 0x88, 0xD9, 0x06, 0x2A,
+            0x2B, 0x0E, 0x15, 0x43, 0x42, 0x01, 0x00, 0x10, 0x00, 0xD0, 0x0A, 0x02, 0xC6, 0x14, 0xB2, 0xF1,
+            0x9A, 0x9B, 0xB7, 0xA2, 0xE3, 0xEE, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(!night_light_from_bytes(&off), "0x13 record means Night light is off");
+        assert!(night_light_from_bytes(&on), "0x15 record with 0x10 0x00 flag means Night light is on");
+        assert!(!night_light_from_bytes(&[]), "empty or truncated bytes read as off");
+        assert!(!night_light_from_bytes(&[0u8; 30]), "unrecognised header reads as off");
     }
 
     /// On the PC it is run on, by hand: what Windows says (nothing is changed).

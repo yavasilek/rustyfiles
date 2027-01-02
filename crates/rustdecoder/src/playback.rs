@@ -186,36 +186,34 @@ impl Playback {
         let mut decoder = None;
         let mut tracks = Vec::new();
         let mut current = None;
+        // (read once for the sound and the picture: a Matroska file's index means walking the whole file, issue 7608)
+        let movie = crate::container::read(&mut std::fs::File::open(path)?)?;
         if sink.is_some() {
-            match std::fs::File::open(path).map_err(crate::Error::Io).and_then(|mut f| crate::container::read(&mut f)) {
-                Ok(movie) => {
-                    tracks = movie.audio_tracks();
-                    // the default first, then the others in order: the first that opens plays
-                    let first = Movie::default_audio_track(&tracks);
-                    let order: Vec<usize> = first.into_iter().chain((0..tracks.len()).filter(|&i| Some(i) != first)).collect();
-                    for i in order {
-                        match AudioDecoder::open_choice(path, &movie, &tracks[i]) {
-                            Ok(d) => {
-                                decoder = Some(d);
-                                current = Some(i);
-                                note.clear();
-                                break;
-                            }
-                            Err(e) => note = format!("audio track not playable: {e}"),
-                        }
+            tracks = movie.audio_tracks();
+            // the default first, then the others in order: the first that opens plays
+            let first = Movie::default_audio_track(&tracks);
+            let order: Vec<usize> = first.into_iter().chain((0..tracks.len()).filter(|&i| Some(i) != first)).collect();
+            for i in order {
+                match AudioDecoder::open_choice(path, &movie, &tracks[i]) {
+                    Ok(d) => {
+                        decoder = Some(d);
+                        current = Some(i);
+                        note.clear();
+                        break;
                     }
-                    if tracks.is_empty() {
-                        note = "no audio track".into();
-                    }
+                    Err(e) => note = format!("audio track not playable: {e}"),
                 }
-                Err(e) => note = format!("audio track not playable: {e}"),
+            }
+            if tracks.is_empty() {
+                note = "no audio track".into();
             }
         }
         let time: Arc<dyn TimeSource> = match (&sink, &decoder) {
             (Some(s), Some(_)) => s.time_source(),
             _ => Arc::new(SystemTime::new()),
         };
-        let mut player = Player::open_with(path, ring, time)?;
+        let mut player = Player::open_movie(path, &movie, ring, time)?;
+        drop(movie);
         // the clock starts at whichever comes first: with the sound earlier than the first
         // picture, starting at the picture played the sound that much late
         if let Some(d) = &decoder {

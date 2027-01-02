@@ -34,8 +34,6 @@ use parking_lot::RwLock;
 
 use crate::thumbs::Bgra;
 
-/// The default size limit (the app's setting turns it into `configure`'s argument).
-pub const DEFAULT_LIMIT_MB: u64 = 512;
 /// Pictures bigger than this (the preview pane's, Quick Look's) are not kept: they are rare and large, and the pane has its own lane.
 pub const MAX_PX: u32 = 512;
 /// A picture made faster than this is not worth a file (the shell served it from its own cache, or it is trivial).
@@ -357,7 +355,9 @@ fn decode(bytes: &[u8], key: &Key) -> Option<Bgra> {
     }
     let format = if codec == Codec::Jpeg { image::ImageFormat::Jpeg } else { image::ImageFormat::Qoi };
     let img = image::load_from_memory_with_format(payload, format).ok()?;
-    let rgba = img.to_rgba8();
+    // QOI already decodes to RGBA, so its pixels are taken over instead of copied into a
+    // second image of the same size; for a JPEG this converts exactly as `to_rgba8` did
+    let rgba = img.into_rgba8();
     if rgba.width() != w || rgba.height() != h {
         return None;
     }

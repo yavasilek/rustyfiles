@@ -106,6 +106,13 @@ pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     for (clsid, shell_name) in SHELL_CLASS_VERBS {
         set_shell_class_verb(&base, exe, clsid, shell_name)?;
     }
+    // (a verb another copy of rustyfiles took over from a program follows too: it beats `Folder`, so folders still opened in that copy)
+    for (class, ..) in HANDLER_CLASSES {
+        let verb = format!(r"{class}\shell\open");
+        if ours(classes_root, &verb) {
+            set_command(&base, &format!(r"{verb}\command"), &cmd)?;
+        }
+    }
     remove_archive_verbs(classes_root);
     register_app(exe, classes_root)
 }
@@ -119,7 +126,9 @@ pub fn add_menu_entry(exe: &str, label: &str, classes_root: &str) -> anyhow::Res
     for class in MENU_CLASSES {
         let verb = base.create(format!(r"{class}\shell\{MENU_VERB}"))?;
         verb.set_string("", label)?;
-        verb.set_string("Icon", app_icon_value(exe))?;
+        // (the entry is written again when the program has moved: the icon chosen in Settings stays, as under "Open with")
+        let chosen = verb.get_string("Icon").ok().filter(|v| is_chosen_icon(v));
+        verb.set_string("Icon", chosen.unwrap_or_else(|| app_icon_value(exe)))?;
         // (%V: the folder itself, and on its empty room the folder that is open)
         verb.create("command")?.set_string("", format!("\"{exe}\" \"%V\""))?;
     }
@@ -233,6 +242,25 @@ pub fn set_app_icon(icon: Option<&str>, classes_root: &str) -> bool {
     app.set_string("ApplicationIcon", wanted).is_ok()
 }
 
+/// The same for "Open in rustyfiles" in Explorer's menu, which kept the program's own icon too (issue 3416). True when it changed.
+/// Nothing is written where the entry is off.
+pub fn set_menu_icon(icon: Option<&str>, classes_root: &str) -> bool {
+    let mut changed = false;
+    for class in MENU_CLASSES {
+        let path = format!(r"{class}\shell\{MENU_VERB}");
+        let Some(exe) = verb_command(classes_root, &path).as_deref().and_then(program_of) else { continue };
+        let Ok(verb) = CURRENT_USER.options().read().write().open(format!(r"{classes_root}\{path}")) else { continue };
+        let wanted = match icon.map(str::trim).filter(|i| !i.is_empty()) {
+            Some(i) => app_icon_value(i),
+            None => app_icon_value(&exe.to_string_lossy()),
+        };
+        if !verb.get_string("Icon").is_ok_and(|v| v.eq_ignore_ascii_case(&wanted)) {
+            changed |= verb.set_string("Icon", wanted).is_ok();
+        }
+    }
+    changed
+}
+
 /// Whether the archives' icon as it is registered stays: one is there, ours or one that the user put in its place.
 ///
 /// WHY: every update registers again, and it wrote the zip folder icon over the user's own (issue 4877). An icon whose file is gone
@@ -322,6 +350,17 @@ fn other_handler_of(classes_root: &str, class: &str) -> Option<OtherHandler> {
 /// Another program's handler for folders or for drives (see [`HANDLER_CLASSES`]): the folders' one when both are there.
 pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
     HANDLER_CLASSES.iter().find_map(|(class, ..)| other_handler_of(classes_root, class))
+}
+
+/// Another copy of rustyfiles than `exe` that opens the folders (a portable copy, a build folder). Its command is ours by name, so
+/// `is_enabled` says yes in every copy: the switch looked on here while folders opened in the other one.
+pub fn other_copy(exe: &str, classes_root: &str) -> Option<OtherHandler> {
+    ["Folder", "Directory", "Drive"].iter().find_map(|class| {
+        let verb = format!(r"{class}\shell\open");
+        let command = verb_command(classes_root, &verb).filter(|_| ours(classes_root, &verb))?;
+        let program = program_of(&command).filter(|p| !p.as_os_str().eq_ignore_ascii_case(exe))?;
+        Some(OtherHandler { program_exists: program.exists(), program: Some(program), command })
+    })
 }
 
 
@@ -490,6 +529,29 @@ mod tests {
         let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
     }
 
+    /// Issue 3416: "Open in rustyfiles" in Explorer's menu shows the icon chosen in Settings, also after the program has moved, and
+    /// the program's own again when the choice is taken back.
+    #[test]
+    fn the_menu_entry_shows_the_chosen_app_icon() {
+        let root = format!(r"Software\rustyfiles-test-menu-icon-{}\Classes", std::process::id());
+        let icon = |class: &str| CURRENT_USER.open(format!(r"{root}\{class}\shell\{MENU_VERB}")).unwrap().get_string("Icon").unwrap();
+        // (a program with an icon that is on every PC)
+        let folder = format!(r"{}\explorer.exe", std::env::var("WINDIR").unwrap());
+        assert!(!set_menu_icon(Some(&folder), &root));
+        assert!(CURRENT_USER.open(&root).is_err(), "choosing an icon does not turn the entry on");
+        add_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root).unwrap();
+        assert!(set_menu_icon(Some(&folder), &root));
+        for class in MENU_CLASSES {
+            assert_eq!(icon(class), format!("\"{folder}\",0"), "{class}");
+        }
+        assert!(!set_menu_icon(Some(&folder), &root), "nothing to do the second time");
+        assert!(heal_menu_entry(r"C:\b\rustyfiles.exe", "Open in rustyfiles", &root));
+        assert_eq!(icon("Drive"), format!("\"{folder}\",0"), "the program has moved");
+        assert!(set_menu_icon(None, &root));
+        assert_eq!(icon("Drive"), r#""C:\b\rustyfiles.exe",0"#);
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
     /// Issue 7365: Explorer's own way for its taskbar icon goes, another program's stays, and a second look finds nothing to do.
     #[test]
     fn explorers_direct_launch_goes_and_nothing_else_with_it() {
@@ -586,6 +648,33 @@ mod tests {
     }
 
     use super::*;
+
+    /// Folders open in another copy of rustyfiles: that copy is named, and turning it on here takes every verb over, the ones the
+    /// other copy had taken from a program too. That program still gets its own back.
+    #[test]
+    fn another_copy_is_seen_and_replaced() {
+        let root = format!(r"Software\rustyfiles-test-copy-{}\Classes", std::process::id());
+        let (old, me) = (r"C:\old\rustyfiles.exe", r"C:\new\rustyfiles.exe");
+        assert_eq!(other_copy(me, &root), None, "nothing there");
+        // (a program that is on the disk, and not this test's own exe: see the tests above)
+        let theirs = format!(r#""{}\System32\cmd.exe" "%1""#, std::env::var("WINDIR").unwrap());
+        let base = CURRENT_USER.create(&root).unwrap();
+        for class in ["Directory", "Drive"] {
+            base.create(format!(r"{class}\shell\open\command")).unwrap().set_string("", &theirs).unwrap();
+        }
+        assert_eq!(other_copy(me, &root), None, "another program is not a copy of ours");
+        enable(old, &root).unwrap();
+        take_over_folders(old, &root).unwrap();
+        assert_eq!(other_copy(&old.to_uppercase(), &root), None, "its own path, in any letter case");
+        assert_eq!(other_copy(me, &root).and_then(|o| o.program), Some(old.into()));
+        enable(me, &root).unwrap();
+        assert_eq!(other_copy(me, &root), None);
+        disable(&root).unwrap();
+        for class in ["Directory", "Drive"] {
+            assert_eq!(verb_command(&root, &format!(r"{class}\shell\open")).as_deref(), Some(theirs.as_str()));
+        }
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
 
     #[test]
     fn directory_open_for_packaged_apps_is_reversible() {

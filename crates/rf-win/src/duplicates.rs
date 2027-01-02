@@ -155,13 +155,30 @@ pub fn size_groups(tree: &DiskTree, under: u32, min: u64, cancel: &AtomicBool) -
         .collect()
 }
 
-/// Items grouped by size, sizes that only one item has dropped.
+/// Items grouped by size, sizes that only one item has dropped. Sorted by size first, with the order the items came in
+/// breaking ties, so a group keeps that order: most sizes are one file's alone, and a map would make a `Vec` for every one
+/// of them only to drop it.
 fn group_sizes<T>(items: impl Iterator<Item = (T, u64)>) -> Vec<Vec<(T, u64)>> {
-    let mut by: HashMap<u64, Vec<(T, u64)>> = HashMap::new();
-    for (t, s) in items {
-        by.entry(s).or_default().push((t, s));
+    let mut items: Vec<(usize, T, u64)> = items.enumerate().map(|(i, (t, s))| (i, t, s)).collect();
+    items.sort_unstable_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    let mut cur: Vec<(T, u64)> = Vec::new();
+    let mut cur_size: Option<u64> = None;
+    for (_, t, s) in items {
+        if cur_size != Some(s) {
+            if cur.len() > 1 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            cur_size = Some(s);
+        }
+        cur.push((t, s));
     }
-    by.into_values().filter(|g| g.len() > 1).collect()
+    if cur.len() > 1 {
+        out.push(cur);
+    }
+    out
 }
 
 /// `group` split by `key`; keys that only one item has are dropped. The items keep their order within a key.
@@ -191,13 +208,40 @@ struct Read1 {
     head: [u8; 32],
 }
 
-/// Hard links of one file made one entry: the first name met stays, the others become its `links`.
+/// Hard links of one file made one entry: the first name met stays, the others become its `links`. A big group (many files
+/// with the same size and start) looks each id up in a map once it has turned up enough distinct files for scanning the
+/// entries so far to cost more than the map; the first name met and the order of the links are the same either way.
 fn merge_links(group: Vec<Read1>) -> Vec<(Read1, Vec<PathBuf>)> {
+    // Scanning the entries so far is cheap while there are few distinct files, however many
+    // links they have between them: a group of links to a handful of files never pays for a
+    // map. Only a group that keeps turning up new files (128 of them, with as many again
+    // still to come) is indexed, so the scan cannot turn quadratic either.
     let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::new();
-    for r in group {
+    let mut group = group.into_iter();
+    while let Some(r) = group.next() {
         match out.iter_mut().find(|(o, _)| o.id == r.id) {
             Some((_, links)) => links.push(r.path),
-            None => out.push((r, Vec::new())),
+            None => {
+                out.push((r, Vec::new()));
+                if out.len() == 128 && group.len() >= 128 {
+                    break;
+                }
+            }
+        }
+    }
+    if group.len() == 0 {
+        return out;
+    }
+    let mut at: HashMap<_, usize> = HashMap::with_capacity(out.len() + group.len());
+    at.extend(out.iter().enumerate().map(|(i, (r, _))| (r.id, i)));
+    out.reserve(group.len());
+    for r in group {
+        match at.get(&r.id) {
+            Some(&i) => out[i].1.push(r.path),
+            None => {
+                at.insert(r.id, out.len());
+                out.push((r, Vec::new()));
+            }
         }
     }
     out
@@ -218,7 +262,7 @@ const SKIP_ATTRS: u32 = attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_O
 /// Size, last write time and attributes, without opening the file (no recall of a placeholder).
 fn look(path: &Path) -> Option<(u64, u64, u32)> {
     use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
-    let w = crate::wide::wide(path.as_os_str());
+    let w = crate::wide::long_path(path);
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     // SAFETY: `w` is NUL-terminated and outlives the call; `d` is the struct GetFileExInfoStandard fills.
     unsafe { GetFileAttributesExW(windows::core::PCWSTR(w.as_ptr()), GetFileExInfoStandard, (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast()) }.ok()?;
@@ -517,6 +561,33 @@ mod tests {
     }
 
     #[test]
+    fn hard_link_merging_keeps_the_first_file_and_link_order() {
+        for distinct in [1usize, 8, 127, 128, 129, 300, 1000] {
+            let make = |i: usize, round: usize| Read1 {
+                path: PathBuf::from(format!("file-{i}-{round}")),
+                size: 8192,
+                modified: round as u64,
+                protected: round == 0,
+                id: ((i % 2) as _, (i / 2) as u64),
+                head: [round as u8; 32],
+            };
+            let group = (0..3).flat_map(|round| (0..distinct).map(move |i| make(i, round))).collect();
+            let merged = merge_links(group);
+            assert_eq!(merged.len(), distinct);
+            for (i, (first, links)) in merged.iter().enumerate() {
+                let expected = make(i, 0);
+                assert_eq!(first.id, expected.id);
+                assert_eq!(first.path, expected.path);
+                assert_eq!(first.size, expected.size);
+                assert_eq!(first.modified, expected.modified);
+                assert_eq!(first.protected, expected.protected);
+                assert_eq!(first.head, expected.head);
+                assert_eq!(links, &vec![make(i, 1).path, make(i, 2).path]);
+            }
+        }
+    }
+
+    #[test]
     fn sizes_only_one_file_has_are_dropped() {
         let g = group_sizes([("a", 5), ("b", 7), ("c", 5), ("d", 9), ("e", 9), ("f", 9)].into_iter());
         let mut lens: Vec<usize> = g.iter().map(Vec::len).collect();
@@ -576,6 +647,26 @@ mod tests {
         // the minimum leaves the small ones out
         let out = search(&dir, 1000);
         assert_eq!(out.groups.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A copy in a deep folder is past 260 characters: the tree lists it, so the search has to read it.
+    #[test]
+    fn copies_past_260_characters_are_found() {
+        let dir = temp("long");
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("one.txt"), b"same text").unwrap();
+        fs::write(deep.join("two.txt"), b"same text").unwrap();
+        assert!(deep.join("one.txt").as_os_str().len() > 260);
+
+        let out = search(&dir, 1);
+        assert_eq!(out.skipped, 0);
+        assert_eq!(out.groups.len(), 1, "{:?}", out.groups);
+        assert_eq!(names(&out.groups[0]), vec!["one.txt", "two.txt"]);
+        // asked again right before the copies go to the Recycle Bin
+        let copy = &out.groups[0].files[1];
+        assert!(unchanged(&copy.path, out.groups[0].size, copy.modified));
         fs::remove_dir_all(&dir).unwrap();
     }
 

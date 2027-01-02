@@ -87,6 +87,11 @@ pub fn own_picture_here(path: &Path, size: u32) -> Option<Bgra> {
     is_own_picture(path).then(|| crate::look::decode::own_picture_thumbnail(path, size)).flatten()
 }
 
+/// A picture's bytes (JPEG, PNG) as a thumbnail, its longer side at most `size`: the cover inside a video, for the same helper.
+pub fn picture_of_bytes(bytes: &[u8], size: u32) -> Option<Bgra> {
+    crate::look::decode::picture_of_bytes(bytes, size)
+}
+
 /// Whether the shell has a thumbnail provider for files of this extension (lower case, no dot): one a program registered for the
 /// type itself, for its class or for its kind. Read from the registry once for each extension and remembered until the program ends
 /// (a provider installed meanwhile is seen after a restart).
@@ -370,11 +375,31 @@ const FOREIGN_LOOK: usize = 2000;
 /// Whether a file directly in `folder` (the shell does not look deeper) has an extension that `foreign` says yes to.
 fn holds_foreign(folder: &Path, foreign: impl Fn(&str) -> bool) -> bool {
     let Ok(entries) = std::fs::read_dir(folder) else { return false };
-    entries.flatten().enumerate().any(|(i, e)| {
-        i >= FOREIGN_LOOK
-            || Path::new(&e.file_name()).extension().and_then(|x| x.to_str()).is_some_and(|x| x.len() <= 32 && foreign(&x.to_ascii_lowercase()))
-                && e.file_type().is_ok_and(|t| !t.is_dir())
-    })
+    // Each type is asked about once in a folder: a folder of JPEGs otherwise lowercases the same extension and takes the
+    // provider map's lock for every file, to learn the same answer up to `FOREIGN_LOOK` times.
+    let mut answered: Vec<(String, bool)> = Vec::new();
+    for (i, e) in entries.flatten().enumerate() {
+        if i >= FOREIGN_LOOK {
+            return true;
+        }
+        let name = e.file_name();
+        let Some(ext) = Path::new(&name).extension().and_then(|x| x.to_str()).filter(|x| x.len() <= 32) else { continue };
+        // The kept names are lowercased, and `eq_ignore_ascii_case` folds only ASCII, so a repeat in any case finds its
+        // answer without a new string and a non-ASCII extension is told from another exactly as the lowercasing told it.
+        let yes = match answered.iter().find(|(seen, _)| seen.eq_ignore_ascii_case(ext)) {
+            Some((_, yes)) => *yes,
+            None => {
+                let lowered = ext.to_ascii_lowercase();
+                let yes = foreign(&lowered);
+                answered.push((lowered, yes));
+                yes
+            }
+        };
+        if yes && e.file_type().is_ok_and(|t| !t.is_dir()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The folder of [`stand_in`]s.
@@ -450,7 +475,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
             return Ok((b, Some(PictureSource::Thumbnail)));
         }
         // SVG drawings from the file itself (issue 1001): Windows has no thumbnail provider for them either
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        if is_drawing(path)
             && let Some(b) = crate::look::decode::svg_thumbnail(path, size)
         {
             return Ok((b, Some(PictureSource::File)));
@@ -471,7 +496,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
         // where WIC took 200 to 2400 ms, the same picture in the same process. Only while the folder's first tiles are
         // being made at normal priority (`Burst`): in background mode the shell is the better deal, because it decodes
         // in another process at its own priority.
-        if in_burst() && crate::pane_picture::handles(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
+        if in_burst() && crate::pane_picture::handles(path) && !four_colour_jpeg(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
             return Ok((b, Some(PictureSource::File)));
         }
     }
@@ -663,7 +688,7 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImag
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
     if matches!(kind, Kind::Icon) {
-        return r.map(|b| (fit_to(b, size), None));
+        return r.map(|b| (fit_to(without_empty_border(b, size), size), None));
     }
     // A folder's preview is the folder drawn with its first pictures in it, on a transparent ground. For some folders (a hidden one,
     // some with programs' pictures in them) the shell hands it over with no alpha at all, and it came out as a black square with the
@@ -824,6 +849,47 @@ fn is_folder_preview(b: &Bgra) -> bool {
         return false;
     }
     (x1 - x0 + 1).max(y1 - y0 + 1) * 2 >= w.max(h)
+}
+
+/// A program whose icon has only small pictures in it (32 or 48 px, some games) is answered with that small picture alone in the
+/// middle of a big empty one, and it was drawn as a dot among full sized icons (a Discord report with Squad's in the search). The
+/// empty border is cut off, but never so far that the picture is stretched to more than twice its own pixels at `size`: it would only
+/// be a blur then. A picture that fills half of its square or more is handed back as it is, and so is a small one (its border is
+/// drawn on purpose). Pure.
+fn without_empty_border(b: Bgra, size: u32) -> Bgra {
+    let (w, h) = (b.width as usize, b.height as usize);
+    if w != h || w < 96 || b.data.len() != w * h * 4 {
+        return b;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    for (i, p) in b.data.chunks_exact(4).enumerate() {
+        if p[3] > 16 {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if x1 < x0 || y1 < y0 {
+        return b;
+    }
+    let drawn = (x1 - x0 + 1).max(y1 - y0 + 1);
+    // (the sizes a program's small icon comes in; a bigger one is not what this is about)
+    let Some(frame) = [16, 24, 32, 48, 64].into_iter().find(|&f| f >= drawn) else { return b };
+    let side = frame.max(size as usize / 2);
+    if side * 2 > w {
+        return b;
+    }
+    // the cut square lies around the middle of what is drawn, and inside the picture
+    let from = |lo: usize, hi: usize| ((lo + hi + 1) / 2).saturating_sub(side / 2).min(w - side);
+    let (left, top) = (from(x0, x1), from(y0, y1));
+    let mut data = Vec::with_capacity(side * side * 4);
+    for y in top..top + side {
+        let row = (y * w + left) * 4;
+        data.extend_from_slice(&b.data[row..row + side * 4]);
+    }
+    Bgra { width: side as u32, height: side as u32, data }
 }
 
 /// A cloud placeholder's picture without reading the file (issue 1745). Blocking, so only from a worker (see [`get_image`]).
@@ -1020,7 +1086,8 @@ fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> 
         let n = GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
         anyhow::ensure!(n as usize >= std::mem::size_of::<BITMAP>(), "GetObject failed");
         let bm = ds.dsBm;
-        anyhow::ensure!(!bm.bmBits.is_null() && bm.bmBitsPixel == 32, "unsupported bitmap");
+        // (`bmBits` is null for a bitmap that came from another process, issue 8080: `GetDIBits` below reads that one as well)
+        anyhow::ensure!(bm.bmBitsPixel == 32, "unsupported bitmap");
         let w = bm.bmWidth as u32;
         let h = bm.bmHeight.unsigned_abs();
         // Let GDI hand the rows over top-down: the DIB's own row order can't be trusted (for
@@ -1468,6 +1535,8 @@ pub struct Request {
     pub kind: Kind,
     /// The picture the user is looking at right now (the preview pane's): see `ThumbPool` lanes.
     pub urgent: bool,
+    /// Both sides of the preview pane's picture box in device pixels, when known.
+    pub pane_bounds: Option<(u32, u32)>,
     /// The pixels the picture's box has on the screen, when the asker knows them: a picture that comes out bigger is made to fit
     /// them (`fit_to`). `None` leaves the picture as Windows gave it, which is what every asker that gives its size in the
     /// interface's own pixels counts on (on a scaled display the bigger picture is what keeps it sharp there).
@@ -1477,13 +1546,15 @@ pub struct Request {
     /// If `path` turns out to be a folder, its icon is wanted and not the pictures in it (issue 4899). Asked of the worker: whoever
     /// draws a bookmark or a pin has only its path, and looking on the disk what it is could hold up the window.
     pub plain_folder: bool,
+    /// The Recycle Bin's state when the picture was requested. None asks for the shell's current picture.
+    pub recycle_full: Option<bool>,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, recycle_full: None, queued: std::time::Instant::now() }
     }
 }
 
@@ -1518,10 +1589,13 @@ const LANE_THREADS: usize = 2;
 /// to 2.5 s on a warm thread (up to 30 s on a lane thread while the list's workers made their tiles through the shell
 /// at the same moment) and WIC's 12 ms; on an idle machine 23 to 75 ms and 9 ms. Everything else, and a file WIC cannot
 /// read, is the shell's.
-fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
+fn urgent_image(path: &Path, size: u32, kind: Kind, bounds: Option<(u32, u32)>) -> Option<Bgra> {
     // (not a cloud placeholder: decoding it would download it; `get_image` asks for its picture without reading it)
-    if matches!(kind, Kind::Thumbnail) && crate::pane_picture::handles(path) && !is_online_only_path(path) {
-        if let Ok(b) = crate::pane_picture::decode(path, size) {
+    // The shell's cached JPEG XL thumbnail can lose the frame's ICC profile (#4858).
+    // Try the optional Windows codec here only, leaving list thumbnails and Compare alone.
+    let jxl = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"));
+    if matches!(kind, Kind::Thumbnail) && (crate::pane_picture::handles(path) || jxl) && !is_online_only_path(path) {
+        if let Ok((b, _)) = crate::pane_picture::decode_in(path, size, bounds) {
             return Some(b);
         }
     }
@@ -1647,6 +1721,46 @@ fn mark_rebuilt_for_gen(path: &Path, size: u32, fit: u32, kind: u8, dir_gen: u32
     map.insert((refresh_path_key(path), size, fit, kind), dir_gen);
 }
 
+/// Whether the file is a JPEG in CMYK (four colour parts), as print programs save it. Our own decoder turns those into RGB without
+/// their colour profile, far too vivid; the shell reads the profile, so it is asked for them first (issue 7627). Reads the file's
+/// header only.
+fn four_colour_jpeg(path: &Path) -> bool {
+    std::fs::File::open(path).ok().and_then(|f| jpeg_parts(&mut std::io::BufReader::new(f))) == Some(4)
+}
+
+/// How many colour parts a JPEG has, from its frame header; `None` for any other file.
+fn jpeg_parts(r: &mut (impl std::io::Read + std::io::Seek)) -> Option<u8> {
+    let mut two = [0u8; 2];
+    r.read_exact(&mut two).ok()?;
+    if two != [0xFF, 0xD8] {
+        return None;
+    }
+    // (a real file has a few dozen parts before the frame header; a broken one must not be walked for ever)
+    for _ in 0..1000 {
+        r.read_exact(&mut two).ok()?;
+        // (any number of FF may stand before a marker)
+        while two[0] == 0xFF && two[1] == 0xFF {
+            r.read_exact(&mut two[1..]).ok()?;
+        }
+        let [0xFF, marker] = two else { return None };
+        match marker {
+            0x01 | 0xD0..=0xD7 => continue,
+            0xD8..=0xDA => return None,
+            _ => {}
+        }
+        r.read_exact(&mut two).ok()?;
+        let rest = u16::from_be_bytes(two).checked_sub(2)?;
+        // (C4, C8 and CC are tables, not frame headers)
+        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let mut head = [0u8; 6];
+            r.read_exact(&mut head).ok()?;
+            return Some(head[5]);
+        }
+        r.seek(std::io::SeekFrom::Current(rest.into())).ok()?;
+    }
+    None
+}
+
 /// Decodes a picture directly from disk on a manual F5 refresh, bypassing Windows' thumbnail cache and any stale EXIF
 /// embedded thumbnail for common image formats before falling back to [`get_image`].
 fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
@@ -1655,7 +1769,8 @@ fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
     unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(w.as_ptr().cast()), None) };
     let direct = (!req.path.is_dir()
         && matches!(req.kind, Kind::Thumbnail | Kind::ThumbnailOnly)
-        && is_common_picture(&req.path))
+        && is_common_picture(&req.path)
+        && !four_colour_jpeg(&req.path))
         .then(|| crate::look::decode::own_picture_thumbnail(&req.path, req.size))
         .flatten();
     let made = direct.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
@@ -1669,19 +1784,20 @@ pub fn has_own_picture(name: &str) -> bool {
 
 // Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
 // Pictures kept under 6 could be .url shortcut icons framed in a 1 px gray square by the shell above 48 px (issue 6472).
-// (7 and 9 were earlier KEPT_FOLDER; 8 is KEPT_VIDEO; 11 is KEPT_FOLDER, 12 is KEPT_TIFF.)
+// (7 and 9 were earlier KEPT_FOLDER; 8 was an earlier KEPT_VIDEO; 11 is KEPT_FOLDER, 12 is KEPT_TIFF, 13 was an earlier KEPT_VIDEO, 14 is KEPT_VIDEO.)
 const KEPT_ICON: u8 = 10;
 // Folders kept under 7 could be the plain folder, where the shell had kept their preview without alpha (issue 4116).
 // Folders kept under 9 could be Windows' copy from before the folder's files changed (issue 7296).
 const KEPT_FOLDER: u8 = 11;
 // Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
-const KEPT_VIDEO: u8 = 8;
+// Videos kept under 8 that start black lack the cover the file carries (issue 7677); under 13 all the others do.
+const KEPT_VIDEO: u8 = 14;
 // TIFFs kept under 1 lay as the pixels do in the file, without its orientation.
 const KEPT_TIFF: u8 = 12;
 
 /// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
 fn is_video_name(path: &Path) -> bool {
-    const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
+    const EXTS: [&str; 17] = ["mp4", "m4v", "mov", "3gp", "3g2", "lrf", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
@@ -1718,6 +1834,17 @@ fn make_or_read_with_cache(
         return get_image(&req.path, req.size, Kind::Icon).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
     }
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    if let Some(full) = req.recycle_full {
+        // The shell can still show the previous state (issue 887). Like the Dock, ask for the user's
+        // full or empty picture directly, or that old picture stays cached under the new state.
+        if let Some(crate::dock::IconSource::Resource { file, index }) = crate::dock::model::recycle_bin_icon(full)
+            && !crate::folder_custom::icon_on_another_computer(&file, None)
+            && let Some(b) = crate::dock::icons::extract_resource(&file, index, req.size)
+        {
+            return Some(Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+        }
+        return make();
+    }
     // A cloud placeholder's picture is not kept in our files: Windows keeps the provider's picture itself, and the type's icon it
     // falls back to would stay there under the same key once the file is downloaded (a download changes neither its size nor its
     // time).
@@ -1847,7 +1974,7 @@ impl Lane {
                             let req = q.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let (image, source) = urgent_image(&req.path, req.size, req.kind)
+                            let (image, source) = urgent_image(&req.path, req.size, req.kind, req.pane_bounds)
                                 .map(|b| (b, Some(PictureSource::File)))
                                 .or_else(|| sourced_image(&req.path, req.size, req.kind).ok())
                                 .map_or((None, None), |(b, source)| (Some(Arc::new(b)), source));
@@ -1915,7 +2042,12 @@ fn is_quick(req: &Request) -> bool {
         || is_common_picture(&req.path)
         || crate::embedded_thumb::handles(&req.path)
         || crate::psd_thumb::handles(&req.path)
-        || req.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        || is_drawing(&req.path)
+}
+
+/// A drawing [`crate::look::decode::svg_thumbnail`] is asked for.
+fn is_drawing(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svghmi"))
 }
 
 /// The index `take_next` serves: the first request the caller may take in the newest frame that
@@ -2069,6 +2201,11 @@ impl ThumbPool {
         }
     }
 
+    /// The newest request goes first. Do not put a neighbour ahead of a waiting preview.
+    pub fn urgent_waiting(&self) -> bool {
+        self.lane.get().is_some_and(|lane| !lane.queue.lock().is_empty())
+    }
+
     fn request_urgent(&self, req: Request) {
         let lane = self.lane.get_or_init(|| Lane::spawn(self.on_done.clone()));
         let mut q = lane.queue.lock();
@@ -2096,6 +2233,28 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pane_converts_the_jxl_frame_profile_when_the_codec_is_installed() {
+        use crate::look::decode::{JxlProblem, decode_jxl};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/linear8.jxl");
+        assert!(super::urgent_image(&path, 8, super::Kind::Icon, None).is_none());
+        if matches!(decode_jxl(&path, 8), Err(JxlProblem::NoCodec)) {
+            // The urgent lane will try the shell instead.
+            assert!(super::urgent_image(&path, 8, super::Kind::Thumbnail, None).is_none());
+            return;
+        }
+        // Lossless 8 x 8 RGB (128, 64, 32) with the linear profile from linear16.png.
+        assert_eq!(crate::pane_picture::source_colour(&path).as_deref(), Some("Linear test RGB (ICC)"));
+        for size in [8, 4] {
+            let picture = super::urgent_image(&path, size, super::Kind::Thumbnail, None).unwrap();
+            assert_eq!((picture.width, picture.height), (size, size));
+            for pixel in picture.data.chunks_exact(4) {
+                assert!(pixel[2].abs_diff(188) <= 2 && pixel[1].abs_diff(137) <= 2 && pixel[0].abs_diff(99) <= 2, "{pixel:?}");
+                assert_eq!(pixel[3], 255);
+            }
+        }
+    }
+
     /// Issue 4116: a folder's preview can be made anew when the copy Windows keeps is no preview.
     #[test]
     fn a_folders_preview_can_be_made_anew() {
@@ -2218,6 +2377,28 @@ mod tests {
         assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
     }
 
+    /// Issue 7627: a CMYK JPEG is told by its frame header, whatever stands before it, and a broken file is just not one.
+    #[test]
+    fn a_cmyk_jpeg_is_told_by_its_header() {
+        let parts = |bytes: &[u8]| super::jpeg_parts(&mut std::io::Cursor::new(bytes));
+        let file = |frame: u8, colours: u8| {
+            let mut v = vec![0xFF, 0xD8, 0xFF, 0xE2, 0, 6, 0xFF, 0xC0, 1, 2, 0xFF, 0xC4, 0, 3, 9, 0xFF, 0xFF, frame, 0, 8 + 3 * colours, 8, 0, 16, 0, 16, colours];
+            v.resize(v.len() + 3 * colours as usize, 1);
+            v
+        };
+        assert_eq!(parts(&file(0xC0, 4)), Some(4));
+        assert_eq!((parts(&file(0xC2, 3)), parts(&file(0xC0, 1))), (Some(3), Some(1)), "progressive RGB, and grey");
+        let whole = file(0xC0, 4);
+        assert!((0..20).all(|n| parts(&whole[..n]).is_none()), "cut off before the frame header ends");
+        assert_eq!(parts(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(parts(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 1]), None, "a length that cannot be");
+        let real = std::env::temp_dir().join(format!("rf-cmyk-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(16, 16, image::Rgb([200, 40, 90])).save(&real).unwrap();
+        assert!(!super::four_colour_jpeg(&real));
+        assert_eq!(super::jpeg_parts(&mut std::fs::File::open(&real).unwrap()), Some(3));
+        let _ = std::fs::remove_file(&real);
+    }
+
     #[test]
     fn a_picture_type_windows_does_not_know_gets_a_thumbnail() {
         let dir = std::env::temp_dir().join(format!("rf-own-types-{}", std::process::id()));
@@ -2295,6 +2476,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A folder picture is checked by file type, not by file: many files of a few types in mixed case ask about each type
+    /// once, and a file of a foreign type among them is still found.
+    #[test]
+    fn each_file_type_in_a_folder_is_asked_about_once() {
+        let dir = std::env::temp_dir().join(format!("rf-foreign-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a folder.PDF")).unwrap();
+        for i in 0..50 {
+            std::fs::write(dir.join(format!("{i}.{}", ["JPG", "jpg", "JpG"][i % 3])), b"").unwrap();
+        }
+        std::fs::write(dir.join("b.PNG"), b"").unwrap();
+        std::fs::write(dir.join("c.png"), b"").unwrap();
+        std::fs::write(dir.join("d.txt"), b"").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let foreign = |e: &str| {
+            asked.borrow_mut().push(e.to_string());
+            e == "pdf"
+        };
+        assert!(!super::holds_foreign(&dir, &foreign), "only a folder of the foreign type");
+        let mut seen = asked.borrow().clone();
+        seen.sort();
+        assert_eq!(seen, ["jpg", "pdf", "png", "txt"], "each type once, in lower case");
+        std::fs::write(dir.join("z.PdF"), b"").unwrap();
+        asked.borrow_mut().clear();
+        assert!(super::holds_foreign(&dir, &foreign), "a file of the foreign type among the plain ones");
+        assert_eq!(asked.borrow().iter().filter(|e| *e == "pdf").count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Issue 7052: a file is judged by its own type, whatever that type is. Only PDFs were before, so the Insta360 provider for
     /// .insv and .insp ran in this process and its spinning threads could not be ended.
     #[test]
@@ -2351,6 +2561,26 @@ mod tests {
         assert_eq!(icon_step(105), 128);
         assert_eq!(icon_step(168), 256);
         assert_eq!(icon_step(300), 300, "bigger than any step: as asked");
+    }
+
+    /// Issue 8080: a thumbnail handler that runs in a program of its own (Proton Drive) hands over a bitmap without a pointer to its
+    /// pixels, because COM copies it from one process to the other.
+    #[test]
+    fn a_bitmap_from_another_process_is_a_picture_too() {
+        use windows::Win32::Graphics::Gdi::{BITMAP, CreateBitmap, DeleteObject, GetObjectW, HGDIOBJ};
+        let pixels: Vec<u8> = (0..6u8).flat_map(|i| [i, 100 + i, 200 + i, 255]).collect();
+        // SAFETY: 2 x 3 pixels of 4 bytes are what `pixels` holds; the bitmap is deleted once it has been read.
+        let (bits, picture) = unsafe {
+            let hbmp = CreateBitmap(2, 3, 1, 32, Some(pixels.as_ptr() as *const _));
+            let mut bm = BITMAP::default();
+            GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+            let picture = super::hbitmap_to_bgra(hbmp, false);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            (bm.bmBits, picture)
+        };
+        assert!(bits.is_null(), "a bitmap like the one COM hands over");
+        let picture = picture.unwrap();
+        assert_eq!((picture.width, picture.height, picture.data), (2, 3, pixels));
     }
 
     #[test]
@@ -2412,6 +2642,35 @@ mod tests {
         // exactly half of the longer side still counts (a narrow folder shape); a pixel less does not
         assert!(is_folder_preview(&picture(256, 64..192, 0)));
         assert!(!is_folder_preview(&picture(256, 64..191, 0)));
+    }
+
+    /// A program with only small pictures in its icon: the shell answers with the small one in the middle of a big empty picture.
+    #[test]
+    fn a_small_icon_alone_in_a_big_picture_loses_its_empty_border() {
+        // `drawn` = the square that is painted, in a picture `side` px big
+        let picture = |side: u32, drawn: std::ops::Range<u32>| {
+            let mut data = vec![0u8; (side * side * 4) as usize];
+            for y in drawn.clone() {
+                for x in drawn.clone() {
+                    data[((y * side + x) * 4) as usize..][..4].copy_from_slice(&[10, 20, 30, 255]);
+                }
+            }
+            Bgra { width: side, height: side, data }
+        };
+        let painted = |b: &Bgra| b.data.chunks_exact(4).filter(|p| p[3] == 255).count();
+        // 48 px in 256: cut to its own 48, or to half of what was asked when that is more
+        let b = without_empty_border(picture(256, 104..152), 96);
+        assert_eq!((b.width, b.height, painted(&b)), (48, 48, 48 * 48), "the whole icon is kept");
+        let b = without_empty_border(picture(256, 104..152), 256);
+        assert_eq!((b.width, painted(&b)), (128, 48 * 48), "no more than twice its own pixels");
+        // in the corner, the way some answers have it: the cut stays inside the picture
+        let b = without_empty_border(picture(256, 0..32), 64);
+        assert_eq!((b.width, painted(&b)), (32, 32 * 32));
+        // an ordinary icon, an empty picture and a small one stay as they are
+        assert_eq!(without_empty_border(picture(256, 16..240), 96).width, 256);
+        assert_eq!(without_empty_border(picture(256, 60..190), 96).width, 256);
+        assert_eq!(without_empty_border(picture(256, 0..0), 96).width, 256);
+        assert_eq!(without_empty_border(picture(48, 16..32), 48).width, 48);
     }
 
     #[test]
@@ -2602,9 +2861,11 @@ mod tests {
             assert_eq!(t.entered.recv_timeout(WAIT).unwrap(), key, "the lane thread took it");
         }
         // (the lane is now full of work: nothing below can start)
+        assert!(!t.pool.urgent_waiting());
         for key in 100..110u64 {
             t.ask(key, true);
         }
+        assert!(t.pool.urgent_waiting());
         let mut dropped = Vec::new();
         for _ in 0..(10 - URGENT_KEEP) {
             let s = t.seen.recv_timeout(WAIT).unwrap();

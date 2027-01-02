@@ -72,6 +72,18 @@ pub(crate) fn start_menu_links() -> Vec<PathBuf> {
     start_menu_shortcuts(&crate::apps_direct::start_menu_roots()).into_iter().map(|s| s.1).collect()
 }
 
+/// Creation dates of shortcuts, not install dates. An update can also add a shortcut.
+/// Only return names: the caller matches them to live AppsFolder entries before offering a launch.
+pub fn recent_shortcuts() -> Vec<(u64, String)> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now();
+    start_menu_shortcuts(&crate::apps_direct::start_menu_roots()).into_iter().filter_map(|(name, path)| {
+        let created = path.metadata().ok()?.created().ok()?;
+        if now.duration_since(created).ok()?.as_secs() >= 30 * 86_400 { return None; }
+        Some((created.duration_since(UNIX_EPOCH).ok()?.as_secs(), name))
+    }).collect()
+}
+
 /// The shortcuts that "All apps" does not list, by name. Pure.
 fn not_listed(apps: &[App], shortcuts: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
     let names: std::collections::HashSet<String> = apps.iter().map(|a| a.name.trim().to_lowercase()).collect();
@@ -83,7 +95,43 @@ fn not_listed(apps: &[App], shortcuts: Vec<(String, PathBuf)>) -> Vec<(String, P
         .collect()
 }
 
+/// [`not_listed`], with each shortcut called what `shown` says Windows calls it (its file name where it says nothing). Pure.
+///
+/// WHY (issue 8185): Windows keeps many system shortcuts under English file names and shows them in the display language (the
+/// folder's desktop.ini names them). Listed by file name, they stood in "All apps" in English beside a Russian Windows.
+/// The file name is compared first, so only the few shortcuts left over are asked about.
+fn not_listed_by_shown_name(apps: &[App], shortcuts: Vec<(String, PathBuf)>, shown: impl Fn(&Path) -> Option<String>) -> Vec<(String, PathBuf)> {
+    let left = not_listed(apps, shortcuts).into_iter().map(|(stem, link)| (shown(&link).unwrap_or(stem), link)).collect();
+    not_listed(apps, left)
+}
+
+/// The name Windows shows for a file: a shortcut without its `.lnk`, in the display language where its folder gives one.
+fn shown_name(file: &Path) -> Option<String> {
+    let w = wide(file);
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
+    display(&item, SIGDN_NORMALDISPLAY)
+}
+
 type TargetArgs = (Option<PathBuf>, Option<String>);
+
+/// Whether the program an entry points at has been uninstalled: a `.exe` on a lettered drive that is there, while the file is
+/// not. Anything else is kept: no target (packaged apps, advertised installer shortcuts, whose target is under
+/// `Windows\Installer`), a path with variables, a network share, a drive that is unplugged, a folder that may not be looked into.
+///
+/// WHY (issue 7546): with rustyfiles as the shell the AppsFolder kept an uninstalled program for minutes, as a blank white entry
+/// in Start that did nothing when clicked.
+fn program_is_gone(target: Option<&Path>) -> bool {
+    let Some(t) = target else { return false };
+    if !t.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) || t.components().any(|c| c.as_os_str().eq_ignore_ascii_case("Installer")) {
+        return false;
+    }
+    let Some(std::path::Component::Prefix(drive)) = t.components().next() else { return false };
+    let std::path::Prefix::Disk(letter) = drive.kind() else { return false };
+    if !t.is_absolute() || !Path::new(&format!("{}:\\", letter as char)).try_exists().unwrap_or(false) {
+        return false;
+    }
+    matches!(t.try_exists(), Ok(false))
+}
 
 /// Start menu shortcuts that "All apps" does not list yet, as entries of their own (their id is the shortcut file).
 /// Also returns each shortcut's already-resolved `(target, args)` so deduplication does not re-open the `.lnk` file.
@@ -92,11 +140,11 @@ type TargetArgs = (Option<PathBuf>, Option<String>);
 /// HyperTask's entries made at 02:27 were still missing from it minutes later (2026-12-16), so a program installed in shell mode
 /// was never found by Start's search. A shortcut to a document or web page is left out, as in [`list`].
 fn unlisted_shortcuts(apps: &[App], known: &mut HashMap<String, TargetArgs>) -> Vec<App> {
-    not_listed(apps, start_menu_shortcuts(&crate::apps_direct::start_menu_roots()))
+    not_listed_by_shown_name(apps, start_menu_shortcuts(&crate::apps_direct::start_menu_roots()), shown_name)
         .into_iter()
         .filter_map(|(name, link)| {
             let info = crate::shortcut::resolve(&link).ok()?;
-            if is_document(&info.target.to_string_lossy()) || only_uninstalls(&name, Some(&info.target)) {
+            if is_document(&info.target.to_string_lossy()) || only_uninstalls(&name, Some(&info.target)) || program_is_gone(Some(&info.target)) {
                 return None;
             }
             let id = link.to_string_lossy().into_owned();
@@ -154,21 +202,23 @@ fn sort_and_deduplicate(apps: &mut Vec<App>) {
 }
 
 fn sort_and_deduplicate_with(apps: &mut Vec<App>, known: &HashMap<String, TargetArgs>) {
-    apps.sort_by_key(|a| a.name.to_lowercase());
-    let sorted = std::mem::take(apps);
+    // Each name is folded once and carried through both sorts and the group scan: folding inside
+    // the sort key repeated the work for every comparison, on a list of 400+ apps.
+    let mut sorted: Vec<(String, App)> = std::mem::take(apps).into_iter().map(|a| (a.name.to_lowercase(), a)).collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Vec::with_capacity(sorted.len());
-    let mut start = 0;
-    while start < sorted.len() {
-        let name = sorted[start].name.to_lowercase();
-        let end = sorted[start..].iter().position(|a| a.name.to_lowercase() != name).map_or(sorted.len(), |n| start + n);
-        let group = &sorted[start..end];
-        if group.len() == 1 {
-            out.push(group[0].clone());
-        } else if group.iter().all(|a| a.id.eq_ignore_ascii_case(&group[0].id)) {
-            out.push(group[0].clone());
+    let mut sorted = sorted.into_iter().peekable();
+    let mut group: Vec<(String, App)> = Vec::new();
+    while let Some(first) = sorted.next() {
+        group.push(first);
+        while sorted.peek().is_some_and(|next| next.0 == group[0].0) {
+            group.push(sorted.next().unwrap());
+        }
+        if group.len() == 1 || group.iter().all(|(_, a)| a.id.eq_ignore_ascii_case(&group[0].1.id)) {
+            out.push(group.drain(..).next().unwrap());
         } else {
             let mut unique: Vec<(String, App, (bool, bool, bool))> = Vec::new();
-            for app in group {
+            for (_, app) in &group {
                 let (identity, target, args) = app_identity_with(app, known);
                 let preference = icon_preference(app, target.as_deref(), args.as_deref());
                 keep_best(&mut unique, identity, app.clone(), preference);
@@ -179,9 +229,11 @@ fn sort_and_deduplicate_with(apps: &mut Vec<App>, known: &HashMap<String, Target
             if unique.iter().any(|(_, app, _)| !is_autogenerated(&app.id)) {
                 unique.retain(|(_, app, _)| !is_autogenerated(&app.id));
             }
-            out.extend(unique.into_iter().map(|(_, app, _)| app));
+            // Every entry of the group shares the one folded name.
+            let folded = std::mem::take(&mut group[0].0);
+            out.extend(unique.into_iter().map(|(_, app, _)| (folded.clone(), app)));
+            group.clear();
         }
-        start = end;
     }
     *apps = merge_same_app_under_two_names(out, known);
 }
@@ -190,14 +242,14 @@ fn sort_and_deduplicate_with(apps: &mut Vec<App>, known: &HashMap<String, Target
 /// while All apps shows the translated name, and the name check in [`not_listed`] cannot see they
 /// are one app (issue 4100). Entries that resolve to the same app are merged whatever they are
 /// called, and the All apps entry wins over a shortcut entry so the translated name stays.
-fn merge_same_app_under_two_names(apps: Vec<App>, known: &HashMap<String, TargetArgs>) -> Vec<App> {
-    let mut kept: Vec<App> = Vec::with_capacity(apps.len());
+fn merge_same_app_under_two_names(apps: Vec<(String, App)>, known: &HashMap<String, TargetArgs>) -> Vec<App> {
+    let mut kept: Vec<(String, App)> = Vec::with_capacity(apps.len());
     let mut places: HashMap<String, usize> = HashMap::new();
     for app in apps {
-        let (identity, _, _) = app_identity_with(&app, known);
+        let (identity, _, _) = app_identity_with(&app.1, known);
         match places.get(&identity) {
             Some(&at) => {
-                if entry_rank(&app) > entry_rank(&kept[at]) {
+                if entry_rank(&app.1) > entry_rank(&kept[at].1) {
                     kept[at] = app;
                 }
             }
@@ -207,8 +259,8 @@ fn merge_same_app_under_two_names(apps: Vec<App>, known: &HashMap<String, Target
             }
         }
     }
-    kept.sort_by_key(|a| a.name.to_lowercase());
-    kept
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept.into_iter().map(|(_, app)| app).collect()
 }
 
 /// Which of two entries for one app stays: a real entry over a synthetic one, and the All apps
@@ -435,7 +487,7 @@ pub fn list() -> anyhow::Result<Vec<App>> {
             if !is_document(&id) && !is_uninstaller(&name) && !name.trim().is_empty() {
                 if !id.contains('!') {
                     let target_args = item_target_and_arguments(item);
-                    if only_uninstalls(&name, target_args.0.as_deref()) {
+                    if only_uninstalls(&name, target_args.0.as_deref()) || program_is_gone(target_args.0.as_deref()) {
                         continue;
                     }
                     known.insert(id.clone(), target_args);
@@ -560,6 +612,23 @@ fn launch_directly(app: &App) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_shortcut_is_listed_by_the_name_windows_shows() {
+        let apps = [super::App { name: "Таблица символов".into(), id: "charmap".into() }];
+        let links = vec![
+            ("Character Map".to_string(), std::path::PathBuf::from(r"C:\s\Character Map.lnk")),
+            ("Steps Recorder".to_string(), std::path::PathBuf::from(r"C:\s\Steps Recorder.lnk")),
+            ("Tool".to_string(), std::path::PathBuf::from(r"C:\s\Tool.lnk")),
+        ];
+        let got = super::not_listed_by_shown_name(&apps, links, |p| match p.file_stem()?.to_str()? {
+            "Character Map" => Some("Таблица символов".into()),
+            "Steps Recorder" => Some("Средство записи действий".into()),
+            _ => None,
+        });
+        let names: Vec<_> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Средство записи действий", "Tool"]);
+    }
+
+    #[test]
     fn a_store_app_is_activated_first_only_without_explorer() {
         let notepad = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
         assert_eq!(activated_first(notepad, false), Some(notepad));
@@ -616,6 +685,26 @@ mod tests {
         ];
         sort_and_deduplicate(&mut apps);
         assert_eq!(apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(), ["Browser.WebApp!Map", "Store.Map_8wekyb3d8bbwe!App"]);
+    }
+
+    #[test]
+    fn sorting_by_folded_name_keeps_unicode_names_and_ties_in_order() {
+        let mut apps = vec![
+            App { name: "banana".into(), id: "Vendor.Banana!App".into() },
+            App { name: "ÄPFEL".into(), id: "Vendor.AppleTwo!App".into() },
+            App { name: "İSTANBUL".into(), id: "Vendor.IstanbulTwo!App".into() },
+            App { name: "apple".into(), id: "Vendor.AppleLow!App".into() },
+            App { name: "äpfel".into(), id: "Vendor.AppleOne!App".into() },
+            App { name: "Apple".into(), id: "Vendor.AppleUp!App".into() },
+            App { name: "istanbul".into(), id: "Vendor.IstanbulOne!App".into() },
+        ];
+        sort_and_deduplicate(&mut apps);
+        // Names that fold to the same text keep the order they came in; the dotted capital I
+        // folds to i plus a combining dot, so it sorts after the plain istanbul.
+        assert_eq!(
+            apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(),
+            ["Vendor.AppleLow!App", "Vendor.AppleUp!App", "Vendor.Banana!App", "Vendor.IstanbulOne!App", "Vendor.IstanbulTwo!App", "Vendor.AppleTwo!App", "Vendor.AppleOne!App"]
+        );
     }
 
     #[test]
@@ -696,6 +785,17 @@ mod tests {
         assert!(is_run_dialog_app("  microsoft.windows.shell.rundialog "));
         assert!(!is_run_dialog_app("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
         assert!(!is_run_dialog_app(""));
+    }
+
+    #[test]
+    fn a_program_whose_file_is_gone_is_not_listed_and_an_unsure_one_is() {
+        let here = std::env::current_exe().unwrap();
+        assert!(!program_is_gone(Some(&here)));
+        assert!(program_is_gone(Some(&here.with_file_name("no-such-program-7546.exe"))));
+        for kept in [r"%windir%\nothing.exe", r"\\server\share\nothing.exe", r"C:\Windows\Installer\{x}\nothing.exe", r"C:\nothing\readme.txt"] {
+            assert!(!program_is_gone(Some(Path::new(kept))), "{kept}");
+        }
+        assert!(!program_is_gone(None));
     }
 
     #[test]

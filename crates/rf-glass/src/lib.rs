@@ -372,6 +372,10 @@ pub(crate) enum Cmd {
     /// The process-wide look changed (`set_look`): every window draws again.
     LookChanged,
     Shown { hwnd: isize },
+    /// One window's glass comes on the screen in the same frame as another one's leaves it ([`take_over`]).
+    TakeOver { from: isize, to: isize },
+    /// A window with glass is about to open: the graphics device is made ready ([`warm`]).
+    Warm,
     /// A window's glass may (or may not) freeze while the window is not in front, see [`set_freezable`].
     Freezable { hwnd: isize, on: bool },
     /// Something that decides what a window is owed changed (the setting [`set_freeze_when_behind`], the foreground window, the pointer
@@ -399,6 +403,8 @@ impl Cmd {
             Cmd::SetLens { .. } => "set_lens",
             Cmd::LookChanged => "look",
             Cmd::Shown { .. } => "shown",
+            Cmd::TakeOver { .. } => "take_over",
+            Cmd::Warm => "warm",
             Cmd::Freezable { .. } => "freezable",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
@@ -427,6 +433,37 @@ pub fn set_opening(hwnd: isize, on: bool) {
     }
 }
 
+/// Says that a window with glass is about to open: the engine makes its graphics device now, on its own thread, beside the making of the
+/// window, and not only when the window is attached. The device is most of what a first glass waits for (40 to 130 ms, measured
+/// 2026-12-29), and it goes away with the last glass window, so every window that opens alone needs a new one. When no window comes it
+/// is let go again a few seconds later. Costs nothing while some glass is on.
+pub fn warm() {
+    if !any_active() {
+        send(Cmd::Warm);
+    }
+}
+
+/// What is called, on the engine's thread, when the glass is too much for the graphics card: for ten seconds each backdrop took the card
+/// long enough to hold up everything else on the screen. The glass goes on; it is for the program to put something cheaper in its place.
+/// Called again after each further ten seconds. The first call of this function counts.
+pub fn on_too_slow(f: impl Fn() + Send + Sync + 'static) {
+    let _ = TOO_SLOW.set(Box::new(f));
+}
+
+fn tell_too_slow(load: std::time::Duration) {
+    log::warn!("glass: the graphics card does not keep up, a backdrop takes {} ms", load.as_millis());
+    if let Some(f) = TOO_SLOW.get() {
+        f();
+    }
+}
+
+/// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for another reason than waiting for its first glass
+/// ([`set_opening`]). For code that waits for a window to be seen: one that is opening with the glass uncloaks by itself, and only once
+/// the interface thread is free to do it.
+pub fn is_hidden_by_cloak(hwnd: isize, value: u32) -> bool {
+    engine::counts_as_cloaked(value, is_opening(hwnd))
+}
+
 pub(crate) fn is_opening(hwnd: isize) -> bool {
     OPENING.lock().unwrap_or_else(|e| e.into_inner()).contains(&hwnd)
 }
@@ -440,6 +477,8 @@ static PRESENT_SEQS: Mutex<BTreeMap<isize, u64>> = Mutex::new(BTreeMap::new());
 static RIM_CAPS: Mutex<BTreeMap<isize, f32>> = Mutex::new(BTreeMap::new());
 /// The engine thread's command channel, once it has been started.
 static ENGINE: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
+/// See [`on_too_slow`].
+static TOO_SLOW: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 /// What the app last asked for in each lens slot, so the same call made again (the UI draws many times a second) sends nothing. An absent
 /// entry is the same as `None`. Cleared for a window when its glass starts, ends or fails.
 static LENSES_SENT: Mutex<BTreeMap<(isize, u8), LensSpec>> = Mutex::new(BTreeMap::new());
@@ -787,6 +826,7 @@ pub fn detach(hwnd: isize) {
     lumas().remove(&hwnd);
     present_seqs().remove(&hwnd);
     crossproc::mark(hwnd, false);
+    held().remove(&hwnd);
     set_rim_cap(hwnd, None);
     forget_lenses(hwnd);
     // The engine lifts the window's capture exclusion itself, AFTER it has taken its target off the window: lifted earlier, one more
@@ -842,6 +882,30 @@ pub fn set_look(params: LookParams) {
     }
     // without a running engine nothing is drawn; the thread that starts later reads the value itself
     send_if_running(Cmd::LookChanged);
+}
+
+/// Windows whose glass is drawn but not put on the screen yet ([`hold`]).
+static HELD: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
+
+fn held() -> std::sync::MutexGuard<'static, BTreeSet<isize>> {
+    HELD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The glass this window gets next is drawn (its state becomes `Running`) and stays off the screen until [`take_over`]. Call it before
+/// [`attach_with`].
+pub fn hold(hwnd: isize) {
+    held().insert(hwnd);
+}
+
+pub(crate) fn is_held(hwnd: isize) -> bool {
+    held().contains(&hwnd)
+}
+
+/// The glass of `to` ([`hold`]) comes on the screen and the glass of `from` leaves it, in one frame of the compositor: two panels over
+/// each other never show both tints or none. `from` keeps its (unseen) glass until it is detached.
+pub fn take_over(from: isize, to: isize) {
+    held().remove(&to);
+    send_if_running(Cmd::TakeOver { from, to });
 }
 
 /// Ask for a fresh frame after showing a previously hidden glass window.
@@ -978,6 +1042,28 @@ pub fn exclude_from_capture(hwnd: isize, on: bool) {
                 log::debug!("glass: display affinity of {hwnd:#x} not changed: {e}");
             }
         }
+    }
+}
+
+/// Whether a graphics card of this PC that has a screen can draw the glass (a Direct3D 11 device at feature level 11_0), asked the way
+/// the engine asks. Makes a device and lets it go again, which takes a moment: not for the interface thread. With no answer from
+/// Windows about the cards it says yes, and the engine finds out.
+pub fn card_available() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return true };
+        let (mut i, mut asked) = (0, false);
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            if adapter.EnumOutputs(0).is_err() {
+                continue;
+            }
+            asked = true;
+            if gpu::Gpu::on_adapter(&adapter).is_ok() {
+                return true;
+            }
+        }
+        !asked
     }
 }
 

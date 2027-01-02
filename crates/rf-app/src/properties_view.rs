@@ -166,6 +166,7 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
     match rf_ui::root::open(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        rf_win::menu_theme::follow(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
             let mut v = PropsView::new(paths, images, window, cx);
             v.locked = locked;
@@ -283,6 +284,20 @@ enum Page {
     Hashes,
 }
 
+/// Unlike automatic measurements, Windows Properties counts the cloud items in a listing (issue 8798).
+/// The second value says that some folders could not be listed.
+fn folder_totals(path: &Path, attrs: u32, cancelled: &dyn Fn() -> bool) -> Option<(rf_win::foldersize::FolderSize, bool)> {
+    #[cfg(windows)]
+    {
+        rf_win::foldersize::properties_size(path, attrs, cancelled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = attrs;
+        crate::preview::size_cache().get_or_compute(path, cancelled, &mut |_| {}).ok().map(|fs| (fs, false))
+    }
+}
+
 /// Totals for a multi-selection.
 #[derive(Default, Clone)]
 struct Totals {
@@ -290,6 +305,8 @@ struct Totals {
     dirs: u64,
     bytes: u64,
     on_disk: u64,
+    allocation_missing: bool,
+    partial: bool,
     /// Selected folders (the selection itself, not what is inside).
     sel_dirs: u64,
     /// None before the first file; Some(Some(ext)) while every selected file has `ext`
@@ -444,7 +461,7 @@ pub struct PropsView {
     images: Entity<ImageCache>,
     page: Page,
     info: Option<Result<Info, String>>,
-    folder: Option<Option<rf_win::foldersize::FolderSize>>,
+    folder: Option<Option<(rf_win::foldersize::FolderSize, bool)>>,
     totals: Option<Totals>,
     media: Vec<(&'static str, String)>,
     name: Option<Entity<InputState>>,
@@ -465,7 +482,11 @@ pub struct PropsView {
     signatures: Option<rf_win::signature::Signatures>,
     sig_sel: usize,
     security: Option<Result<rf_win::security::Security, String>>,
+    #[cfg(not(target_os = "linux"))]
     sec_sel: usize,
+    /// Linux: the Security tab's executable checkbox, as shown now and as loaded (issue 4512).
+    executable: Option<bool>,
+    executable_loaded: Option<bool>,
     link: Option<rf_win::shortcut::Details>,
     link_loaded: Option<rf_win::shortcut::Details>,
     link_inputs: Option<LinkInputs>,
@@ -615,7 +636,10 @@ impl PropsView {
             signatures: None,
             sig_sel: 0,
             security: None,
+            #[cfg(not(target_os = "linux"))]
             sec_sel: 0,
+            executable: None,
+            executable_loaded: None,
             link: None,
             link_loaded: None,
             link_inputs: None,
@@ -743,7 +767,7 @@ impl PropsView {
                         merge_attrs(&mut acc, i.attrs, true);
                         v.attrs = attrs_from(acc);
                         if v.drive.is_none() {
-                            v.start_details(i.is_dir, cx);
+                            v.start_details(i.is_dir, i.attrs, cx);
                         }
                     }
                     v.info = l.info;
@@ -769,7 +793,6 @@ impl PropsView {
             std::thread::Builder::new()
                 .name("rf-props".into())
                 .spawn(move || {
-                    let cache = crate::preview::size_cache();
                     let mut t = Totals::default();
                     let mut acc = [None; 7];
                     let mut first_file = true;
@@ -778,16 +801,23 @@ impl PropsView {
                         if cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        let Ok(info) = rf_win::fileinfo::info_for_totals(p) else { continue };
+                        let Ok(info) = rf_win::fileinfo::info_for_totals(p) else {
+                            t.partial = true;
+                            continue;
+                        };
                         merge_attrs(&mut acc, info.attrs, i == 0);
                         if info.is_dir {
                             t.sel_dirs += 1;
                             t.dirs += 1;
-                            if let Ok(fs) = cache.get_or_compute(p, &|| cancel.load(Ordering::Relaxed), &mut |_| {}) {
+                            if let Some((fs, partial)) = folder_totals(p, info.attrs, &|| cancel.load(Ordering::Relaxed)) {
                                 t.bytes += fs.bytes;
                                 t.on_disk += fs.allocated.unwrap_or(fs.bytes);
+                                t.allocation_missing |= cfg!(windows) && fs.allocated.is_none();
+                                t.partial |= partial;
                                 t.files += fs.files;
                                 t.dirs += fs.dirs;
+                            } else {
+                                t.partial = true;
                             }
                         } else {
                             t.files += 1;
@@ -836,7 +866,7 @@ impl PropsView {
     }
 
     /// Folder contents (folders) or media properties (files), after the basic info arrived.
-    fn start_details(&mut self, is_dir: bool, cx: &mut Context<Self>) {
+    fn start_details(&mut self, is_dir: bool, attrs: u32, cx: &mut Context<Self>) {
         let Some(path) = self.single().map(Path::to_path_buf) else { return };
         let cancel = self.cancel.clone();
         if is_dir {
@@ -844,15 +874,15 @@ impl PropsView {
             let task = cx.background_spawn(async move {
                 let cancelled = || cancel.load(Ordering::Relaxed);
                 if let Some((archive, inner)) = crate::archive_view::split_inside(&path) {
-                    crate::archive_view::folder_size(&archive, &inner, &cancelled)
+                    crate::archive_view::folder_size(&archive, &inner, &cancelled).map(|fs| (fs, false))
                 } else {
-                    crate::preview::size_cache().get_or_compute(&path, &cancelled, &mut |_| {}).ok()
+                    folder_totals(&path, attrs, &cancelled)
                 }
             });
             cx.spawn(async move |this, cx| {
                 let r = task.await;
                 let _ = this.update(cx, |v, cx| {
-                    v.folder = Some(r);
+                    v.folder = r.map(Some);
                     cx.notify();
                 });
             })
@@ -880,6 +910,12 @@ impl PropsView {
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |v, cx| {
+                #[cfg(target_os = "linux")]
+                if let Ok(s) = &r {
+                    let exec = rf_win::security::is_executable(s.mode);
+                    v.executable = Some(exec);
+                    v.executable_loaded = Some(exec);
+                }
                 v.security = Some(r);
                 cx.notify();
             });
@@ -966,6 +1002,7 @@ impl PropsView {
             || self.folder_tags_now(cx).is_some()
             || self.desc_now(cx) != self.desc_loaded
             || self.label_now(cx).is_some()
+            || self.executable != self.executable_loaded
     }
 
     fn dirty(&self, cx: &App) -> bool {
@@ -1033,6 +1070,12 @@ impl PropsView {
             _ => None,
         };
         let label = self.label_now(cx);
+        // Linux: the Security tab's executable checkbox (issue 4512).
+        #[cfg(target_os = "linux")]
+        let new_mode = match (self.executable, self.executable_loaded, &self.security) {
+            (Some(on), Some(was), Some(Ok(s))) if on != was => Some(rf_win::security::executable_mode(s.mode, on)),
+            _ => None,
+        };
         // a mapped network drive's share: its name is changed as Explorer's Rename does, not on the server (issue 729)
         let network_share =
             self.drive.as_ref().filter(|d| d.kind == rf_win::drives::DriveKind::Network).and_then(|d| rf_win::drives::share_of(d.letter));
@@ -1081,6 +1124,12 @@ impl PropsView {
                         r.map_err(|e| named(it, &e))?;
                     }
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mode) = new_mode
+                && let Some(p) = paths.first()
+            {
+                rf_win::security::set_mode(p, mode).map_err(|e| named(p, &e))?;
             }
             let mut saved_web = None;
             if let Some((shortcut, url, web_icon)) = &web_shortcut {
@@ -1141,6 +1190,12 @@ impl PropsView {
                 v.busy = false;
                 match r {
                     Ok((paths, renamed, saved_web, tags_changed)) => {
+                        #[cfg(target_os = "linux")]
+                        if let (Some(on), Some(was), Some(Ok(s))) = (v.executable, v.executable_loaded, &mut v.security)
+                            && on != was
+                        {
+                            s.mode = rf_win::security::executable_mode(s.mode, on);
+                        }
                         if let Some(shortcut) = saved_web {
                             v.web_icon = shortcut.icon.clone();
                             v.web_icon_loaded = shortcut.icon.clone();
@@ -1165,6 +1220,7 @@ impl PropsView {
                         v.link_loaded = v.link_now(cx);
                         v.link = v.link_loaded.clone();
                         v.compat_loaded = v.compat.clone();
+                        v.executable_loaded = v.executable;
                         v.folder_icon_loaded = v.folder_icon.clone();
                         if let Some(raw) = v.folder_tags_now(cx) {
                             v.folder_tags_loaded = raw;
@@ -1395,7 +1451,7 @@ impl PropsView {
                     card1.push(row(p, t!("Konum"), loc));
                     if i.is_dir {
                         let (size, contents) = match &self.folder {
-                            Some(Some(fs)) => (
+                            Some(Some((fs, _))) => (
                                 crate::preview::size_and_bytes(fs.bytes),
                                 format!("{} {}, {} {}", group(fs.files), t!("dosya"), group(fs.dirs), t!("klasör")),
                             ),
@@ -1403,10 +1459,13 @@ impl PropsView {
                             _ => ("—".into(), "—".into()),
                         };
                         card1.push(row(p, t!("Boyut"), size));
-                        if let Some(d) = self.folder.as_ref().and_then(|f| f.as_ref()).and_then(|fs| fs.allocated) {
+                        if let Some(d) = self.folder.as_ref().and_then(|f| f.as_ref()).and_then(|(fs, _)| fs.allocated) {
                             card1.push(row(p, t!("Disk üzerindeki boyut"), crate::preview::size_and_bytes(d)));
                         }
                         card1.push(row(p, t!("İçerik"), contents));
+                        if matches!(self.folder, Some(Some((_, true)))) {
+                            card1.push(row(p, t!("Durum"), t!("Klasör taraması sınırlıydı; sonuçlar eksik olabilir.").into()));
+                        }
                     } else {
                         card1.push(row(p, t!("Boyut"), crate::preview::size_and_bytes(i.size)));
                         if let Some(d) = i.size_on_disk {
@@ -1428,8 +1487,13 @@ impl PropsView {
             card1.push(row(p, t!("Konum"), format!("{} {dir}", t!("Tümü şurada:"))));
             let suffix = if t.done { String::new() } else { format!(" — {}", t!("hesaplanıyor…")) };
             card1.push(row(p, t!("Boyut"), format!("{}{suffix}", crate::preview::size_and_bytes(t.bytes))));
-            card1.push(row(p, t!("Disk üzerindeki boyut"), format!("{}{suffix}", crate::preview::size_and_bytes(t.on_disk))));
+            if !t.allocation_missing {
+                card1.push(row(p, t!("Disk üzerindeki boyut"), format!("{}{suffix}", crate::preview::size_and_bytes(t.on_disk))));
+            }
             card1.push(row(p, t!("İçerik"), format!("{} {}, {} {}", group(t.files), t!("dosya"), group(t.dirs), t!("klasör"))));
+            if t.partial {
+                card1.push(row(p, t!("Durum"), t!("Klasör taraması sınırlıydı; sonuçlar eksik olabilir.").into()));
+            }
         }
         out.push(card(p, card1));
 
@@ -1498,8 +1562,7 @@ impl PropsView {
         ];
         let open = self.advanced_open;
         rows.push(
-            h_flex()
-                .id("adv")
+            rf_ui::a11y::toggle_button(h_flex().id("adv"), t!("Gelişmiş öznitelikler"), open)
                 .gap_1p5()
                 .py(px(6.))
                 .items_center()
@@ -1888,6 +1951,33 @@ impl PropsView {
         out
     }
 
+    /// Linux's permissions: owner, group, the mode, and a checkbox for the executable bit (issue 4512).
+    #[cfg(target_os = "linux")]
+    fn render_security(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = match &self.security {
+            None => return vec![note(p, t!("Yükleniyor…"))],
+            Some(Err(e)) => return vec![card(p, vec![row(p, t!("Hata"), e.clone())]), self.win_props_link(p, cx)],
+            Some(Ok(s)) => s,
+        };
+        let mut out = posix_security(p, &self.paths[0], s);
+        if !self.is_dir() {
+            let on = self.executable.unwrap_or_else(|| rf_win::security::is_executable(s.mode));
+            out.push(card(
+                p,
+                vec![
+                    check_row(p, "sec-exec", t!("Çalıştırılabilir"), Some(on), cx.listener(move |v, _, _, cx| {
+                        v.executable = Some(!on);
+                        cx.notify();
+                    })),
+                    note(p, t!("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.")),
+                ],
+            ));
+        }
+        out
+    }
+
+    /// Who may do what in the Windows ACL, and the owner.
+    #[cfg(not(target_os = "linux"))]
     fn render_security(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use rf_win::security::{RIGHTS, Right};
         let s = match &self.security {
@@ -1895,10 +1985,6 @@ impl PropsView {
             Some(Err(e)) => return vec![card(p, vec![row(p, t!("Hata"), e.clone())]), self.win_props_link(p, cx)],
             Some(Ok(s)) => s,
         };
-        // (Linux files have no permission list to tick through: their security is who owns them and the nine permission bits)
-        if cfg!(target_os = "linux") {
-            return posix_security(p, &self.paths[0], s);
-        }
         let is_dir = self.is_dir();
         let mut out = vec![card(
             p,
@@ -1918,8 +2004,7 @@ impl PropsView {
             let on = k == sel;
             let group = e.sid.starts_with("S-1-5-32-") || e.sid == "S-1-1-0" || e.sid == "S-1-5-11" || e.sid.starts_with("S-1-15-");
             list.push(
-                h_flex()
-                    .id(("ace", k))
+                rf_ui::a11y::option(h_flex().id(("ace", k)), e.name.clone(), on)
                     .gap_2()
                     .px_2()
                     .py(px(5.))
@@ -2125,8 +2210,7 @@ impl PropsView {
         for (k, g) in s.list.iter().enumerate() {
             let on = k == sel;
             list.push(
-                h_flex()
-                    .id(("sig", k))
+                rf_ui::a11y::option(h_flex().id(("sig", k)), g.signer.clone(), on)
                     .px_1()
                     .py(px(5.))
                     .rounded(px(4.))
@@ -2374,11 +2458,6 @@ fn posix_security(p: &Palette, path: &std::path::Path, s: &rf_win::security::Sec
     )]
 }
 
-#[cfg(not(target_os = "linux"))]
-fn posix_security(_p: &Palette, _path: &std::path::Path, _s: &rf_win::security::Security) -> Vec<AnyElement> {
-    Vec::new()
-}
-
 fn row(p: &Palette, k: &'static str, v: String) -> AnyElement {
     let group = SharedString::from(format!("prop-row-{k}-{v}"));
     h_flex()
@@ -2406,8 +2485,7 @@ fn value_cell(p: &Palette, group: SharedString, v: String) -> AnyElement {
         .child(div().flex_1().min_w_0().child(v))
         .when(!copy.trim().is_empty(), |d| {
             d.child(
-                div()
-                    .id(id)
+                rf_ui::a11y::button(div().id(id), t!("Kopyala"))
                     .flex_shrink_0()
                     .p(px(3.))
                     .rounded(theme::RADIUS_SM)
@@ -2495,8 +2573,7 @@ fn default_app_row(app: &rf_win::openwith::App, current: bool, ext: &str, view: 
 }
 
 fn link_button(p: &Palette, id: &'static str, icon: L, label: &'static str) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::link(h_flex().id(id), label)
         .gap_1p5()
         .items_center()
         .flex_shrink_0()
@@ -2544,8 +2621,7 @@ fn check_row(
         None => (Some(p.accent), Some(L::Minus)),
         Some(false) => (None, None),
     };
-    h_flex()
-        .id(id)
+    rf_ui::a11y::checkbox(h_flex().id(id), label, on == Some(true))
         .gap_3()
         .py(px(7.))
         .items_center()
@@ -2636,8 +2712,7 @@ impl Render for PropsView {
         let show_tabs = pages.len() > 1;
         let tab_btn = |pg: Page, label: &'static str| {
             let on = pg == self.page;
-            div()
-                .id(label)
+            rf_ui::a11y::tab(div().id(label), label, on)
                 .flex_1()
                 .h(px(32.))
                 .px_2()
@@ -2696,8 +2771,7 @@ impl Render for PropsView {
         };
 
         let button = |id: &'static str, label: &'static str, primary: bool| {
-            div()
-                .id(id)
+            rf_ui::a11y::button(div().id(id), label)
                 .min_w(px(88.))
                 .h(px(32.))
                 .px_4()

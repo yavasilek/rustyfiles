@@ -6,6 +6,7 @@
 //! [`plan`] turns the result into a swap-safe sequence of renames.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use regex::RegexBuilder;
 
@@ -54,13 +55,20 @@ pub struct RenameSpec {
     pub mode: Mode,
     /// Apply the mode to the whole name (including the extension) instead of the stem only.
     pub include_ext: bool,
-    /// Names of sibling entries that are NOT part of the batch (collision check, case-insensitive).
-    pub existing: Vec<String>,
+    /// Lowercase names of sibling entries that are NOT part of the batch (collision check,
+    /// case-insensitive). Built once where the siblings are read ([`RenameSpec::existing_set`])
+    /// and shared, so a recompute on every keystroke neither clones nor re-lowercases them.
+    pub existing: Arc<HashSet<String>>,
 }
 
 impl RenameSpec {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, include_ext: false, existing: Vec::new() }
+        Self { mode, include_ext: false, existing: Arc::default() }
+    }
+
+    /// The sibling names of [`RenameSpec::existing`], lowercased for the collision check.
+    pub fn existing_set(names: impl IntoIterator<Item = impl AsRef<str>>) -> Arc<HashSet<String>> {
+        Arc::new(names.into_iter().map(|n| n.as_ref().to_lowercase()).collect())
     }
 }
 
@@ -112,6 +120,9 @@ pub fn free_name(name: &str, is_dir: bool, taken: impl Fn(&str) -> bool) -> Opti
     let (stem, ext) = split_ext(name, is_dir);
     (2..10_000u32).find_map(|n| {
         let tail = format!(" ({n}){ext}");
+        if tail.encode_utf16().count() > 255 {
+            return None;
+        }
         let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
         let fits = |c: &char| {
             let left = room.checked_sub(c.len_utf16());
@@ -206,9 +217,9 @@ fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -
 
 // CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are device names too, as archive
 // extraction already treats them in rf-archive's windows_safe().
-const RESERVED: [&str; 30] = [
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
+const RESERVED: [&str; 32] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
     "LPT²", "LPT³",
 ];
 
@@ -233,7 +244,22 @@ pub fn number_same_names(names: &[String], is_dir: impl Fn(usize) -> bool, numbe
     while out.len() < names.len() {
         // A taken number advances the counter, but the same item still needs a name.
         let (stem, ext) = split_ext(&names[0], is_dir(out.len()));
-        let candidate = format!("{stem}{}{ext}", number(n));
+        let tail = format!("{}{ext}", number(n));
+        // The number and extension alone can pass the limit, as in free_name; no stem
+        // shortening can save that, so there is no numbered name to give.
+        if tail.encode_utf16().count() > 255 {
+            return None;
+        }
+        // A long name is shortened so that the number fits, as in free_name: a name at the
+        // 255-unit limit otherwise gained a number it could not keep and the rename was refused.
+        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
+        let fits = |c: &char| {
+            let left = room.checked_sub(c.len_utf16());
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let short: String = stem.chars().take_while(fits).collect();
+        let candidate = format!("{}{tail}", short.trim_end());
         n += 1;
         if !taken(&candidate) {
             out.push(candidate);
@@ -375,22 +401,31 @@ pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, Re
         })
         .collect();
 
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for n in out.iter().flatten() {
-        *count.entry(n.to_lowercase()).or_default() += 1;
+    // One lowercase key per new name, borrowed by the checks below: lowercasing again in each
+    // of them (and every sibling name) was most of a recompute, which runs on every keystroke.
+    let keys: Vec<Option<String>> = out.iter().map(|r| r.as_ref().ok().map(|n| n.to_lowercase())).collect();
+    let mut count: HashMap<&str, usize> = HashMap::with_capacity(keys.len());
+    for k in keys.iter().flatten() {
+        *count.entry(k.as_str()).or_default() += 1;
     }
-    let existing: HashSet<String> = spec.existing.iter().map(|s| s.to_lowercase()).collect();
     // (names that only stay are side by side already: "Makefile" and "makefile" on Linux, where they stopped the whole rename)
-    let moving: HashSet<String> = items.iter().zip(&out).filter_map(|(it, r)| r.as_ref().ok().filter(|n| **n != it.name)).map(|n| n.to_lowercase()).collect();
-    for r in out.iter_mut() {
-        if let Ok(n) = r {
-            let k = n.to_lowercase();
-            if !moving.contains(&k) {
+    let moving: HashSet<&str> = items
+        .iter()
+        .zip(&out)
+        .zip(&keys)
+        .filter_map(|((it, r), k)| match (r, k) {
+            (Ok(n), Some(k)) if *n != it.name => Some(k.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (r, k) in out.iter_mut().zip(&keys) {
+        if let Some(k) = k {
+            if !moving.contains(k.as_str()) {
                 continue;
             }
-            if count.get(&k).copied().unwrap_or(0) > 1 {
+            if count.get(k.as_str()).copied().unwrap_or(0) > 1 {
                 *r = Err(RenameError::Duplicate);
-            } else if existing.contains(&k) {
+            } else if spec.existing.contains(k.as_str()) {
                 *r = Err(RenameError::Exists);
             }
         }
@@ -443,6 +478,7 @@ pub fn tidy_name(name: &str) -> String {
     let mut joined = false;
     for c in name.chars() {
         if c == ' ' && joined && out.ends_with(' ') {
+            joined = false;
             continue;
         }
         joined = matches!(c, ':' | '*' | '?' | '<' | '>') || (c as u32) < 0x20;
@@ -584,7 +620,7 @@ mod tests {
         let run = |names: [Option<&str>; 3], include_ext: bool| {
             let mut spec = RenameSpec::new(Mode::Names(names.iter().map(|n| n.map(str::to_string)).collect()));
             spec.include_ext = include_ext;
-            spec.existing = vec!["Taken.jpg".into()];
+            spec.existing = RenameSpec::existing_set(["Taken.jpg"]);
             compute(&items, &spec)
         };
         assert_eq!(run([Some("beach"), None, Some("v1.3")], false), [Ok("beach.jpg".into()), Ok("b.jpg".into()), Ok("v1.3".into())]);
@@ -624,6 +660,15 @@ mod tests {
         // the number written another way stays before the extension, and a taken name is still skipped (issue 5754)
         let low_line = |n: u32| format!("_{n:02}");
         assert_eq!(super::number_same_names(&with_ext, |_| false, low_line, |n| n == "photo_01.jpg").unwrap(), ["photo_02.jpg", "photo_03.jpg"]);
+        // a name at the limit is shortened so the number fits, for a file and for a folder
+        for (long, folder) in [(format!("{}.txt", "a".repeat(251)), false), ("a".repeat(255), true), (format!("{}.txt", "\u{1f600}".repeat(125)), false)] {
+            let numbered = super::number_same_names(&vec![long; 2], |_| folder, explorer, |_| false).unwrap();
+            assert!(numbered.iter().all(|n| super::validate(n).is_ok()), "{numbered:?}");
+            assert!(numbered[0].contains(" (1)") && numbered[1].contains(" (2)"), "{numbered:?}");
+        }
+        // an extension that leaves no room for the number has no numbered name
+        let long_ext = format!("a.{}", "b".repeat(252));
+        assert_eq!(super::number_same_names(&vec![long_ext; 2], |_| false, explorer, |_| false), None);
     }
 
     /// Issue 370's own examples, and the rest of the characters.
@@ -632,6 +677,8 @@ mod tests {
         use super::tidy_name;
         assert_eq!(tidy_name("Report: draft 2026?.txt"), "Report - draft 2026.txt");
         assert_eq!(tidy_name("Notes: Q4 \"final\""), "Notes - Q4 'final'");
+        assert_eq!(tidy_name("Notes:  Final.txt"), "Notes -  Final.txt");
+        assert_eq!(tidy_name("this *  that"), "this  that");
         assert_eq!(tidy_name("Episode 1: The Beginning"), "Episode 1 - The Beginning");
         assert_eq!(tidy_name("Episode 1 : The Beginning"), "Episode 1 - The Beginning", "no double spaces around the dash");
         assert_eq!(tidy_name("AC/DC 1\\2 | live"), "AC-DC 1-2 - live");
@@ -655,7 +702,7 @@ mod tests {
         let items: Vec<RenameItem> = ["Makefile", "makefile", "readme", "IMG_1.png"].iter().map(|s| RenameItem::new(*s, false, 0)).collect();
         let find = |find: &str, replace: &str| {
             let mode = Mode::FindReplace { find: find.into(), replace: replace.into(), case_insensitive: false, regex: false };
-            compute(&items, &RenameSpec { existing: vec!["README".into()], ..RenameSpec::new(mode) })
+            compute(&items, &RenameSpec { existing: RenameSpec::existing_set(["README"]), ..RenameSpec::new(mode) })
         };
         assert_eq!(find("IMG_", "Photo "), [Ok("Makefile".into()), Ok("makefile".into()), Ok("readme".into()), Ok("Photo 1.png".into())]);
         // a name that changes into one of them is still refused, and so is the one it would meet
@@ -883,7 +930,7 @@ mod tests {
         assert_eq!(compute(&items(&["a"]), &pat("", 1, 1))[0], Err(RenameError::Empty));
         assert_eq!(validate("a."), Err(RenameError::TrailingDotSpace));
         let mut s = pat("keep", 1, 1);
-        s.existing = vec!["KEEP".into()];
+        s.existing = RenameSpec::existing_set(["KEEP"]);
         assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
     }
 
@@ -891,7 +938,7 @@ mod tests {
     /// the way archive extraction already treats them; near names stay allowed.
     #[test]
     fn reserved_device_names_beyond_the_usual_list_are_refused() {
-        for name in ["CONIN$", "conout$.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
+        for name in ["CONIN$", "conout$.txt", "COM0", "lpt0.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
             assert_eq!(validate(name), Err(RenameError::Reserved), "{name}");
         }
         for name in ["COM10", "CONSOLE", "COM¹0"] {
@@ -950,6 +997,8 @@ mod tests {
             let free = free_name(&long, false, |_| false).unwrap();
             assert!(free.ends_with(" (2).txt") && validate(&free).is_ok(), "{free}");
         }
+        // an extension that leaves no room for the number has no free name
+        assert_eq!(free_name(&format!("a.{}", "b".repeat(252)), false, |_| false), None);
     }
 
     #[test]

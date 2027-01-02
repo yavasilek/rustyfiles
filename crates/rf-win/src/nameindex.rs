@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use rf_core::attrs;
 
-use crate::search::{Matcher, for_each_raw};
+use crate::search::{Matcher, contains_ascii_lower, for_each_raw};
 
 const NONE: u32 = u32::MAX;
 const DIR: u8 = 1;
@@ -426,11 +426,15 @@ pub fn read_refresh(plan: RefreshPlan, cancel: &AtomicBool) -> Refresh {
 /// read to plan, the folders are listed with no lock held, and the result applied in one short
 /// write.
 pub fn refresh_locked(lock: &parking_lot::RwLock<Option<Index>>, dirs: &[PathBuf], cancel: &AtomicBool) {
-    let Some(plan) = lock.read().as_ref().map(|ix| ix.plan_refresh(dirs)) else { return };
+    let Some((root, plan)) = lock.read().as_ref().map(|ix| (ix.root.clone(), ix.plan_refresh(dirs))) else { return };
     if plan.dirs.is_empty() {
         return;
     }
     let r = read_refresh(plan, cancel);
+    // (the drive went away: its folders read as empty, which is not what is in them)
+    if !root.exists() {
+        return;
+    }
     if let Some(ix) = lock.write().as_mut() {
         ix.apply_refresh(r);
     }
@@ -453,6 +457,10 @@ pub fn catch_up_locked(lock: &parking_lot::RwLock<Option<Index>>, cancel: &Atomi
     let r = read_refresh(plan, cancel);
     if cancel.load(Ordering::Relaxed) {
         return Ok(count);
+    }
+    // the drive went away while its folders were listed: they read as empty, and the same records are read again when it is back
+    if count > 0 && !root.exists() {
+        return Err(crate::usn::Gap::Unreadable);
     }
     let mut g = lock.write();
     let ix = g.as_mut().ok_or(crate::usn::Gap::Lost)?;
@@ -717,6 +725,23 @@ impl Index {
     fn name(&self, i: u32) -> &str {
         // names are written from Strings, always valid UTF-8
         std::str::from_utf8(self.names.get(self.name_id[i as usize])).unwrap_or("")
+    }
+
+    /// Room for `entries` more, with `name_bytes` of names, and little more than that.
+    ///
+    /// WHY NOT LET THE ARRAYS GROW BY THEMSELVES: a full `Vec` doubles. A loaded index is exactly full, so the first new file on the
+    /// drive doubled every array: with 2 million entries about 30 MB were taken and never used.
+    fn make_room(&mut self, entries: usize, name_bytes: usize) {
+        fn room<T>(v: &mut Vec<T>, more: usize) {
+            if v.capacity() - v.len() < more {
+                v.reserve_exact(more + v.len() / 32 + 256);
+            }
+        }
+        room(&mut self.parent, entries);
+        room(&mut self.name_id, entries);
+        room(&mut self.flags, entries);
+        room(&mut self.names.off, entries);
+        room(&mut self.names.pool, name_bytes);
     }
 
     /// Gives back what the arrays reserved for growing (after a build or a compaction).
@@ -1007,7 +1032,7 @@ impl Index {
                             }
                             let name = self.names.get(k as u32);
                             let hit = if fast && name.is_ascii() {
-                                name.len() >= needle.len() && name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+                                contains_ascii_lower(name, needle)
                             } else {
                                 m.is_match(std::str::from_utf8(name).unwrap_or(""))
                             };
@@ -1057,6 +1082,26 @@ impl Index {
         if !any {
             return Some(Vec::new());
         }
+        Some(self.best_of(&matched, under, include_hidden, dirs_only, max, rank))
+    }
+
+    /// Like [`Self::search_ranked`] with no pattern before it: `rank` is asked about every different name, so it has to be quick
+    /// to say no (HyperSearch's names that are nearly what was typed, `rf_core::loose`).
+    pub fn search_every_name(&self, under: Option<&Path>, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+        let under = match under {
+            Some(p) => Some(self.node_of(p)?),
+            None => None,
+        };
+        let names = self.names.len();
+        let mut all = vec![u64::MAX; names.div_ceil(64)];
+        if let (Some(last), rest @ 1..) = (all.last_mut(), names % 64) {
+            *last = (1 << rest) - 1;
+        }
+        Some(self.best_of(&all, under, include_hidden, false, max, rank).into_iter().map(|(sc, p, _)| (sc, p)).collect())
+    }
+
+    /// The entries of the best names among `matched` (a bit per name), best first.
+    fn best_of(&self, matched: &[u64], under: Option<u32>, include_hidden: bool, dirs_only: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Vec<(i32, PathBuf, bool)> {
         // score the matching names, keep the best few hundred (a common fragment matches tens
         // of thousands; the best are what is shown)
         const KEEP_NAMES: usize = 600;
@@ -1085,7 +1130,7 @@ impl Index {
         });
         let mut scored = parts.concat();
         if scored.is_empty() {
-            return Some(Vec::new());
+            return Vec::new();
         }
         scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         scored.truncate(KEEP_NAMES);
@@ -1128,7 +1173,7 @@ impl Index {
         });
         let mut hits = found.into_inner().unwrap();
         keep_best_hits(&mut hits, max);
-        Some(hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+        hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect()
     }
 
     fn depth(&self, mut i: u32) -> u32 {
@@ -1214,6 +1259,10 @@ impl Index {
         if r.generation != self.generation {
             return false;
         }
+        let added = || r.dirs.iter().flat_map(|d| &d.added);
+        let entries = added().map(|a| 1 + a.sub.as_ref().map_or(0, |s| s.len())).sum();
+        let name_bytes = added().map(|a| a.name.len() + a.sub.as_ref().map_or(0, |s| s.names.pool.len())).sum();
+        self.make_room(entries, name_bytes);
         for d in r.dirs {
             for k in d.removed {
                 self.mark_removed(d.node, k);
@@ -1667,6 +1716,33 @@ mod tests {
     }
 
     #[test]
+    fn the_indexed_ascii_substring_check_keeps_its_old_answers() {
+        let root = tree("ascii-substring");
+        for name in ["aaaaaaaaaz.txt", "AAAAAAAAAA.txt", "z.txt", "Report.PDF", "document-12345.txt", "café.txt", "Şarkı.mp3"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        for query in ["a", "z", "aaaaaaz", "aaaaaa", "RePorT", "12345", "sarki", "cafe", "missing"] {
+            let (matched, any) = ix.name_matches(query);
+            let needle = query.to_ascii_lowercase();
+            let m = Matcher::new(query);
+            let mut expected_any = false;
+            for k in 0..ix.names.len() {
+                let name = ix.names.get(k as u32);
+                let expected = if name.is_ascii() {
+                    name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+                } else {
+                    m.is_match(std::str::from_utf8(name).unwrap_or(""))
+                };
+                assert_eq!(matched[k / 64] >> (k % 64) & 1 != 0, expected, "{query:?} name {name:?}");
+                expected_any |= expected;
+            }
+            assert_eq!(any, expected_any);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn builds_and_finds_case_insensitively() {
         let root = tree("find");
         let ix = Index::build(&root, &AtomicBool::new(false));
@@ -1881,6 +1957,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every different name is asked about, the last one of the set of bits too, and removed and hidden entries stay out.
+    #[test]
+    fn a_name_that_is_nearly_what_was_typed_is_found_among_all_names() {
+        let root = tree("near");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for i in 0..70 {
+            std::fs::write(root.join(format!("docs/filler {i}.txt")), b"x").unwrap();
+        }
+        std::fs::write(root.join("docs/project-report.md"), b"x").unwrap();
+        std::fs::write(root.join("docs/handbook.pdf"), b"x").unwrap();
+        let mut ix = Index::build(&root, &AtomicBool::new(false));
+        let find = |ix: &Index, q: &str| {
+            let near = rf_core::loose::Loose::new(q).unwrap();
+            ix.search_every_name(None, false, 7, &|n| near.rank(n)).unwrap().into_iter().map(|(_, p)| p).collect::<Vec<_>>()
+        };
+        assert_eq!(find(&ix, "projrep"), [root.join("docs/project-report.md")]);
+        assert_eq!(find(&ix, "hanbook"), [root.join("docs/handbook.pdf")]);
+        assert!(find(&ix, "qwertyu").is_empty());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        ix.search_every_name(None, false, 7, &|_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(asked.into_inner(), ix.distinct_names());
+        std::fs::remove_file(root.join("docs/handbook.pdf")).unwrap();
+        ix.refresh_dirs(&[root.join("docs")], &AtomicBool::new(false));
+        assert!(find(&ix, "hanbook").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The ranked search as it ran with its names scored on one thread.

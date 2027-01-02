@@ -118,6 +118,31 @@ fn closes(key: &str, held: bool) -> bool {
     key == "escape" || (key == "space" && !held)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    CloseMenu,
+    CloseWindow,
+    Pass,
+}
+
+/// With the "More" menu open, Escape dismisses the menu first instead of closing the preview window.
+/// A held Escape repeat after dismissing the menu is ignored so holding the key does not also close the preview.
+fn close_action(key: &str, held: bool, more_open: bool) -> CloseAction {
+    if key == "escape" {
+        if more_open {
+            CloseAction::CloseMenu
+        } else if !held {
+            CloseAction::CloseWindow
+        } else {
+            CloseAction::Pass
+        }
+    } else if closes(key, held) {
+        CloseAction::CloseWindow
+    } else {
+        CloseAction::Pass
+    }
+}
+
 /// Whether fitting the next file changes the window size enough to see. A frame or two of
 /// difference is the window settling on the size it was asked for, not a new size.
 fn size_changes(cur: (f32, f32), size: (f32, f32)) -> bool {
@@ -143,7 +168,6 @@ pub(crate) fn load_abort(path: &std::path::Path) -> std::sync::Arc<std::sync::at
 /// Held by the window while the file it opened off the UI thread is its own: let go (another file, the window closed), the
 /// file's reads stop (issue 2301: a 75 GB video on a NAS was read for minutes after its preview was closed).
 pub(crate) struct LoadAbort {
-    path: PathBuf,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -152,15 +176,15 @@ impl LoadAbort {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut list = LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|(p, _)| *p != path);
-        list.push((path.clone(), flag.clone()));
-        LoadAbort { path, flag }
+        list.push((path, flag.clone()));
+        LoadAbort { flag }
     }
 }
 
 impl Drop for LoadAbort {
     fn drop(&mut self) {
         self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, f)| !(*p == self.path && std::sync::Arc::ptr_eq(f, &self.flag)));
+        LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, f)| !std::sync::Arc::ptr_eq(f, &self.flag));
     }
 }
 
@@ -168,7 +192,20 @@ impl Drop for LoadAbort {
 /// looked at and opened by the background executor (seconds there for a big video's index or a
 /// PDF), the viewer picked here and prepared by the caller.
 pub(crate) async fn load_viewer(path: PathBuf, cx: &mut AsyncApp) -> (Box<dyn Viewer>, Probe) {
-    let probe = cx.background_executor().spawn(async move { Probe::read(&path) }).await;
+    let probe = cx
+        .background_executor()
+        .spawn(async move {
+            let probe = Probe::shown(&path);
+            // (a shortcut's document: its loader asks for the switch by the document's path)
+            if probe.path != path {
+                let mut list = LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(flag) = list.iter().find(|(p, _)| *p == path).map(|(_, f)| f.clone()) {
+                    list.push((probe.path.clone(), flag));
+                }
+            }
+            probe
+        })
+        .await;
     let mut viewer = cx.update(|cx| pick_for(&probe, cx));
     log::debug!("look: {} → {} (opened off the UI thread)", probe.path.display(), viewer.name());
     if let Some(load) = viewer.loader() {
@@ -216,12 +253,20 @@ impl Viewer for Opening {
     }
 }
 
+/// A shortcut's preview keeps the shortcut's name: Delete, Share and the other commands of the bar act on the shortcut.
+fn name_after(prepared: &mut Prepared, path: &std::path::Path, probe: &Probe) {
+    if probe.path != path {
+        prepared.title = file_title(path).to_string();
+    }
+}
+
 /// Dosyaya bakar, görüntüleyiciyi seçer ve hazırlar.
 pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn Viewer>, Prepared) {
-    let probe = Probe::read(path);
+    let probe = Probe::shown(path);
     let mut viewer = pick_for(&probe, cx);
     log::debug!("look: {} → {}", path.display(), viewer.name());
-    let prepared = viewer.prepare(&probe, cx);
+    let mut prepared = viewer.prepare(&probe, cx);
+    name_after(&mut prepared, path, &probe);
     (viewer, prepared)
 }
 
@@ -229,7 +274,7 @@ pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn V
 pub(crate) fn open_as_usual(p: PathBuf) {
     rf_win::sta::run(move |_| {
         crate::open_rules_page::follow_file();
-        if let Err(e) = rf_win::openrules::open(&p) {
+        if let Err(e) = rf_win::openrules::open_and_note(&p) {
             log::warn!("look open: {e:#}");
         }
     });
@@ -254,11 +299,15 @@ impl LookWindow {
                 window.focus(&this.focus, cx);
                 return;
             }
-            if this.pinned {
+            if !this.pinned && cx.global::<LookSettings>().look_close_on_lost_focus {
+                window.remove_window();
                 return;
             }
-            if cx.global::<LookSettings>().look_close_on_lost_focus {
-                window.remove_window();
+            // A pinned preview (or one set to stay open on deactivation) still drops its open menu
+            // when another window takes focus.
+            if this.more_open {
+                this.more_open = false;
+                cx.notify();
             }
         })];
         // Windows' light / dark switch: the tooltips and the other toolkit widgets follow it (issue 954)
@@ -372,7 +421,7 @@ impl LookWindow {
             self.apply(prepared, resize, window, cx);
             return;
         }
-        if rf_win::drives::slow_to_read(&self.path) {
+        if super::viewer::opens_slowly(&self.path) {
             self.load_in_background(resize, window, cx);
             return;
         }
@@ -395,13 +444,14 @@ impl LookWindow {
         // (the one before, if any, is let go: its reads stop)
         self._load_abort = Some(LoadAbort::new(path.clone()));
         self._loading = Some(cx.spawn_in(window, async move |this, cx| {
-            let (mut viewer, probe) = load_viewer(path, cx).await;
+            let (mut viewer, probe) = load_viewer(path.clone(), cx).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.path != probe.path {
+                if this.path != path {
                     return;
                 }
                 this.busy = false;
-                let prepared = viewer.prepare(&probe, cx);
+                let mut prepared = viewer.prepare(&probe, cx);
+                name_after(&mut prepared, &path, &probe);
                 this.viewer = viewer;
                 this.apply(prepared, resize, window, cx);
             });
@@ -658,8 +708,7 @@ impl LookWindow {
     }
 
     fn button(&self, id: &'static str, icon: L, tip: SharedString, active: bool, p: &Palette) -> Stateful<Div> {
-        div()
-            .id(id)
+        rf_ui::a11y::toggle_button(div().id(id), tip.clone(), active)
             .size(px(32.))
             .flex()
             .items_center()
@@ -761,7 +810,7 @@ impl LookWindow {
     fn render_more(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let show_reload = cx.global::<LookSettings>().look_show_reload;
         let item = |id: &'static str, label: &'static str| {
-            div().id(id).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).child(label)
+            rf_ui::a11y::menu_item(div().id(id), label, true, None, None, false).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).child(label)
         };
         let bottom = self.more_bottom.clone();
         let measure = canvas(
@@ -772,15 +821,17 @@ impl LookWindow {
             },
             |_, _, _, _| {},
         );
-        v_flex()
+        let menu = v_flex()
             .child(measure.absolute().inset_0())
             .absolute()
             .top(theme::TITLEBAR_H)
             .right(px(150.))
             .w(px(220.))
             .p_1()
-            // a press on the menu is not also a press on the content under it (a video would pause)
+            // a press inside the menu stays inside it instead of reaching the dismiss scrim or the content under it
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .bg(p.card_bg)
             .border_1()
             .border_color(p.border)
@@ -801,8 +852,7 @@ impl LookWindow {
             // görüntüleyicinin kendi eylemleri
             .children(self.viewer.more_menu(cx).into_iter().enumerate().map(|(i, m)| {
                 let action = m.action.clone();
-                div()
-                    .id(("more-viewer", i))
+                rf_ui::a11y::menu_item(div().id(("more-viewer", i)), m.label.clone(), m.enabled, None, None, false)
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
@@ -816,7 +866,23 @@ impl LookWindow {
                         }))
                     })
                     .child(m.label.clone())
-            }))
+            }));
+        let dismiss = |v: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            v.more_open = false;
+            cx.stop_propagation();
+            cx.notify();
+        };
+        // A click anywhere outside the menu closes it without reaching the picture, video or title bar
+        // underneath (and occluding keeps the title bar's drag area from swallowing clicks on the bar).
+        div()
+            .id("look-more-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
+            .on_mouse_down(MouseButton::Right, cx.listener(dismiss))
+            .on_mouse_down(MouseButton::Middle, cx.listener(dismiss))
+            .child(menu)
     }
 
     /// Görüntüleyicinin içeriği; gövdeden sürükleme dosyayı dışarı sürükler.
@@ -915,8 +981,19 @@ impl Render for LookWindow {
                     }
                     return;
                 }
+                match close_action(k, ev.is_held, v.more_open) {
+                    CloseAction::CloseMenu => {
+                        v.more_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    CloseAction::CloseWindow => {
+                        window.remove_window();
+                        return;
+                    }
+                    CloseAction::Pass => {}
+                }
                 match k {
-                    _ if closes(k, ev.is_held) => window.remove_window(),
                     "enter" => {
                         v.open_file();
                         window.remove_window();
@@ -973,7 +1050,7 @@ impl Render for LookWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_AWAY_LOOKS, BarAway, OpenerWatch, closes, opener_watch_step, should_reload, size_changes};
+    use super::{BAR_AWAY_LOOKS, BarAway, CloseAction, OpenerWatch, close_action, closes, opener_watch_step, should_reload, size_changes};
 
     #[test]
     fn a_space_still_held_from_the_list_does_not_close_the_preview() {
@@ -981,6 +1058,17 @@ mod tests {
         assert!(!closes("space", true), "held since the list: a click in the preview brought its repeats here");
         assert!(closes("escape", false) && closes("escape", true));
         assert!(!closes("enter", false) && !closes("a", false));
+    }
+
+    #[test]
+    fn escape_closes_the_open_more_menu_before_the_preview() {
+        assert_eq!(close_action("escape", false, true), CloseAction::CloseMenu);
+        assert_eq!(close_action("escape", true, true), CloseAction::CloseMenu);
+        assert_eq!(close_action("escape", false, false), CloseAction::CloseWindow);
+        assert_eq!(close_action("escape", true, false), CloseAction::Pass);
+        assert_eq!(close_action("space", false, true), CloseAction::CloseWindow);
+        assert_eq!(close_action("space", true, true), CloseAction::Pass);
+        assert_eq!(close_action("enter", false, true), CloseAction::Pass);
     }
 
     #[test]

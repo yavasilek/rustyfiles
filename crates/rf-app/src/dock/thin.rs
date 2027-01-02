@@ -305,8 +305,9 @@ pub fn set_entry_width(mon: MonId, width_px: Option<f32>, cx: &mut App) {
     let Some(full) = host::visible_glass_rect_on(mon, Kind::Middle, cx) else { return };
     let full = rf_win::dock::layout::edge_axes(full, host::dock_edge(cx));
     let width = width_px.map_or(full.width(), |width| width.round() as i32);
+    let at_the_edge = host::starts_at_the_edge(mon, cx);
     if let Some(zone) = me(cx).and_then(|h| h.mon_mut(mon)).and_then(|m| m.zone.as_mut()) {
-        zone.set_entry_width(full, width);
+        zone.set_entry_width(full, width, at_the_edge);
     }
 }
 
@@ -641,18 +642,18 @@ fn apply_maximized(seen: Vec<(MonId, bool, bool, bool)>, cx: &mut App) -> bool {
 }
 
 /// Whether one monitor's dock needs the 60 ms cursor/popup poller: its model allows hover growth, task-button titles are off, and
-/// no full-screen window covers that monitor.
-fn should_poll(model: &Model, titles: bool, fullscreen: bool) -> bool {
-    model.needs_polling() && !titles && !fullscreen
+/// the dock is not away (`away`: hidden by auto-hide, issue 8303, or for a full-screen window).
+fn should_poll(model: &Model, titles: bool, away: bool) -> bool {
+    model.needs_polling() && !titles && !away
 }
 
 /// The cursor is looked at while, and only while, a dock can grow on hover: a window stands on its band (`Model::needs_polling`),
-/// task-button titles are off, and the monitor is not covered by a full-screen window.
+/// task-button titles are off, and the dock is not away (auto-hide, a full-screen window).
 pub(super) fn sync_poller(cx: &mut App) {
     let titles = window_titles();
     let wanted = cx
         .try_global::<ThinHost>()
-        .is_some_and(|h| h.mons.iter().any(|m| should_poll(&m.model, titles, host::is_fullscreen_on(m.mon, cx))));
+        .is_some_and(|h| h.mons.iter().any(|m| should_poll(&m.model, titles, host::dock_away_on(m.mon, cx))));
     let Some(h) = me(cx) else { return };
     if !wanted {
         h.poller = None;
@@ -953,11 +954,15 @@ mod tests {
         let full = layout::Rect::new(100, 200, 600, 272);
         let monitor = layout::Rect::new(0, 0, 800, 276);
         let mut zone = rf_win::dock::thin::zone(full, layout::Rect::default(), layout::Rect::default(), monitor, 1.0);
-        zone.set_entry_width(full, 338);
+        zone.set_entry_width(full, 338, false);
         assert_eq!((zone.enter.left, zone.enter.right), (181, 519));
         assert!(zone.enters(350, 270));
         assert!(!zone.enters(110, 270));
         assert!(zone.contains(110, 270));
+        // the row that begins at the screen's edge: Start at its left end lets the dock grow, the free room after it does not
+        zone.set_entry_width(full, 338, true);
+        assert_eq!((zone.enter.left, zone.enter.right), (100, 438));
+        assert!(zone.enters(110, 270) && !zone.enters(500, 270));
     }
 
     #[test]
@@ -1143,7 +1148,7 @@ mod tests {
         m.inputs.maximized = true;
         assert!(should_poll(&m, false, false));
         assert!(!should_poll(&m, true, false), "window titles mode never expands on hover");
-        assert!(!should_poll(&m, false, true), "a full-screen window covers this monitor");
+        assert!(!should_poll(&m, false, true), "the dock is away: hidden by itself, or for a full-screen window");
         // secondary monitor remains pollable while another monitor is full-screen
         assert!([true, false].into_iter().any(|fs| should_poll(&m, false, fs)));
         m.inputs.keep_thin_on_hover = true;
