@@ -131,7 +131,7 @@ impl OverflowView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(super::panel::OVERFLOW, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -234,8 +234,10 @@ impl Render for OverflowView {
         }
         for k in 0..data.count {
             let [x, y, w, _] = ts::ovf_cell_in(data.total, k, data.limits);
-            let cell = div()
-                .id(("tray-ovf", k))
+            let tip = tray_strip::overflow_tip(k, cx);
+            let cell = div().id(("tray-ovf", k));
+            let cell = if tip.is_empty() { cell } else { rf_ui::a11y::button(cell, tip) };
+            let cell = cell
                 .absolute()
                 .left(px(x))
                 .top(px(y))

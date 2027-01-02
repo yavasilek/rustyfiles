@@ -140,6 +140,10 @@ pub(super) fn png_save_finished(cx: &mut App) {
 
 fn quit(cx: &mut App) {
     rf_win::tray::hide();
+    // (a page may still be up, or just closed: a process that ends without letting the handler go leaves `prevhost.exe` behind until
+    // Windows notices, minutes later; bounded, quitting must not hang on it)
+    #[cfg(windows)]
+    rf_win::preview_host::let_go(std::time::Duration::from_millis(500));
     cx.quit();
 }
 
@@ -186,8 +190,7 @@ fn handle(msg: Msg, cx: &mut App) {
         }
         Msg::Compare(a, b) => {
             // (the type filter is not asked: two files were chosen to be compared, whatever they are)
-            super::system::app_source(cx);
-            LookManager::compare(a, b, cx);
+            LookManager::toggle_compare(a, b, cx);
         }
         Msg::Close => LookManager::close(cx),
         Msg::AfterDelete(Some(p)) if super::system::allowed(&p, cx) => LookManager::show_after_delete(p, cx),
@@ -258,7 +261,7 @@ pub fn main() {
     // Into rustyfiles.log too, as the app's own lines (the file takes lines from several processes). WHY (issue 660): DirectLook has no
     // console, so its warnings went to a stderr nobody reads; "no audio-related lines in the log" while its sound failed to open.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
-        .target(env_logger::Target::Pipe(Box::new(crate::logfile::Tee::new())))
+        .target(env_logger::Target::Pipe(crate::logfile::Later::new()))
         .format_timestamp_millis()
         .init();
     crate::background::DIRECTLOOK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -293,9 +296,7 @@ pub fn main() {
     crate::run_ui(rf_ui::Interface::Viewer, move |cx| {
         // rustyfiles'ın ayarları: yalnız dil, tema, tarih biçimi için okunur, asla yazılmaz
         cx.set_global(crate::settings::Settings::load());
-        if !rf_win::encoding::user_locale_is_turkish() {
-            rf_core::textload::set_locale_hint(None);
-        }
+        crate::configure_text_encoding();
         crate::settings::apply_window_theme(cx);
         crate::theme::follow_system_accent(cx);
         #[cfg(windows)]
@@ -329,6 +330,9 @@ pub fn main() {
                     let told = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::LookClosed.encode());
                     // rustyfiles is gone and nothing else needs DirectLook (issue 440): it leaves too
                     if !told && !stays && let Some(tx) = AGAIN.get() {
+                        // (Enter opens the file on the shell thread and closes this window at once: leaving before that is done kept
+                        // the file out of the recent items)
+                        let _ = rf_win::sta::call(std::time::Duration::from_secs(5), || ());
                         let _ = tx.unbounded_send(Msg::Quit);
                     }
                 });

@@ -144,10 +144,94 @@ fn list_dir_here(
     cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(Vec<Entry>),
 ) -> Result<usize, ListError> {
+    let network = crate::localized::is_network(dir);
     // a sleeping or switched-off server: said in two seconds, not after Windows' own SMB timeout (21 s and more)
-    if crate::localized::is_network(dir) && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
+    if network && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
         return Err(ListError::ServerSilent);
     }
+    if !network {
+        return look_through(dir, batch_size, cancelled, on_batch, true, network);
+    }
+    let looks = ask_the_share(cancelled, &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)), &mut |last| {
+        let mut given = false;
+        let answer = look_through(dir, batch_size, cancelled, &mut |b| { given = true; on_batch(b) }, last, network);
+        (answer, given)
+    });
+    if let Some(e) = &looks.first_error {
+        match &looks.answer {
+            Ok(0) => log::warn!("listing: a network folder answered \"{e}\" first and then had nothing in it, {} looks", looks.count),
+            Ok(n) => log::warn!("listing: a network folder answered \"{e}\" first and showed {n} entries at look {}", looks.count),
+            Err(_) => {}
+        }
+    }
+    looks.answer
+}
+
+/// The pauses before a network folder is asked again after an error. Short, because a folder that is really gone waits for all of them.
+const SHARE_PAUSES_MS: [u64; 2] = [150, 500];
+
+/// What came of asking a share for a folder: the answer to show, the first error on the way to it, and how often it was asked.
+struct ShareLooks {
+    answer: Result<usize, ListError>,
+    first_error: Option<String>,
+    count: usize,
+}
+
+/// Asks a share for a folder until it answers. A Synology NAS answered the first look with "invalid name", "invalid handle" or "nothing
+/// here", and the same folder opened when it was asked for again (issue 7641). With one repeat the reporter still met folders that
+/// looked empty: "nothing here" right after an error was taken as the truth. So after an error an empty answer is asked for again too.
+/// A folder that is empty without any error is asked for twice, without a pause.
+/// `look(last)` gives the answer and whether entries were handed over; once some were, there is no way back to the beginning.
+fn ask_the_share(
+    cancelled: &dyn Fn() -> bool,
+    pause: &mut dyn FnMut(u64),
+    look: &mut dyn FnMut(bool) -> (Result<usize, ListError>, bool),
+) -> ShareLooks {
+    let (mut answer, mut given) = look(false);
+    let mut first_error: Option<String> = None;
+    let mut count = 1;
+    for (n, ms) in SHARE_PAUSES_MS.into_iter().enumerate() {
+        if given || cancelled() || !asks_the_share_again(&answer) {
+            break;
+        }
+        if let (None, Err(e)) = (&first_error, &answer) {
+            first_error = Some(e.to_string());
+        }
+        if first_error.is_some() {
+            pause(ms);
+            if cancelled() {
+                break;
+            }
+        } else if n > 0 {
+            break; // empty twice and never an error: it is empty
+        }
+        (answer, given) = look(n + 1 == SHARE_PAUSES_MS.len());
+        count += 1;
+    }
+    ShareLooks { answer, first_error, count }
+}
+
+/// Whether what a share said about a folder is asked for once more: an answer that can be a passing one, or nothing in it.
+fn asks_the_share_again(first: &Result<usize, ListError>) -> bool {
+    matches!(first, Ok(0) | Err(ListError::NotFound | ListError::InvalidName | ListError::Os(_)))
+}
+
+/// The Win32 code of a failed call. Taken from the error itself: making it asks COM for details, and `GetLastError` after that can
+/// be another call's.
+fn win32_code(e: &windows::core::Error) -> u32 {
+    e.code().0 as u32 & 0xFFFF
+}
+
+/// One look through `dir`. `last`: no other look follows, so what was read before a failure is handed over.
+/// `network` is the answer `list_dir_here` already asked for, so the drive is not asked twice.
+fn look_through(
+    dir: &Path,
+    batch_size: usize,
+    cancelled: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<Entry>),
+    last: bool,
+    network: bool,
+) -> Result<usize, ListError> {
     let _see = SeePlaceholders::new();
     let mut pattern = long_path(dir);
     pattern.pop(); // NUL
@@ -170,21 +254,18 @@ fn list_dir_here(
     };
     let handle = match handle {
         Ok(h) => h,
-        Err(_) => {
-            let err = unsafe { GetLastError() };
+        Err(e) => {
+            let err = win32_code(&e);
             // Some volumes do not answer the quick form of this call (basic records, large fetch) and say "no more files" or "bad
             // parameter" for a root that does hold files: the roots of E: and F: on a Windows 10 PC opened as "Listing error code
             // 18" while their folders opened by path (issue 3729). Asked once more the plain way before anything is concluded.
-            if !asks_again_plainly(err.0) {
-                return classify_find_failure(dir, err.0);
+            if !asks_again_plainly(err) {
+                return classify_find_failure(dir, err);
             }
             let again = unsafe { FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoStandard, &mut data as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) };
             match again {
                 Ok(h) => h,
-                Err(_) => {
-                    let err = unsafe { GetLastError() };
-                    return classify_find_failure(dir, err.0);
-                }
+                Err(e) => return classify_find_failure(dir, win32_code(&e)),
             }
         }
     };
@@ -192,15 +273,17 @@ fn list_dir_here(
     let mut total = 0usize;
     let mut batch = Vec::with_capacity(batch_size.min(4096));
     // on network folders that would be a round trip per folder: skipped there
-    let localize = !crate::localized::is_network(dir);
+    let localize = !network;
     // (issue 4222: a folder that is on this device loses the Cloud Files tag its files keep, so
-    // items listed inside a registered sync root count as synced by where they stand)
-    let roots = sync_root_paths();
-    let folded_roots = folded_paths(&roots);
-    let in_sync = inside_folded_sync_root(dir, &folded_roots);
+    // items listed inside a registered sync root count as synced by where they stand; with no
+    // sync roots there is nothing to compare, so the folder is not folded either)
+    let folded_roots = folded_sync_roots();
+    let folded_dir = if folded_roots.is_empty() { String::new() } else { folded_path(dir) };
+    let in_sync = inside_folded_dir(&folded_dir, &folded_roots);
+    let child_roots = ChildSyncRoots::new(dir, &folded_dir, &folded_roots);
     let result = loop {
         if let Some(mut e) = to_entry(&data) {
-            if in_sync || (e.is_dir() && child_is_sync_root(dir, &e.name, &folded_roots)) {
+            if in_sync || (e.is_dir() && child_roots.contains(&e.name)) {
                 e.cloud = true;
             }
             // Explorer's localized folder names (only read-only / system folders can have one)
@@ -216,18 +299,20 @@ fn list_dir_here(
                 }
             }
         }
-        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_NO_MORE_FILES {
+        if let Err(e) = unsafe { FindNextFileW(handle, &mut data) } {
+            let err = win32_code(&e);
+            if err == ERROR_NO_MORE_FILES.0 {
                 break Ok(());
             }
-            break Err(ListError::Os(err.0));
+            break Err(ListError::Os(err));
         }
     };
     unsafe {
         let _ = FindClose(handle);
     }
-    if !batch.is_empty() {
+    // (nothing handed over yet and another look to come: that one starts from the beginning)
+    let again = !last && total == 0 && result.is_err();
+    if !batch.is_empty() && !again {
         total += batch.len();
         on_batch(batch);
     }
@@ -298,9 +383,7 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
     }
     let Some(mut e) = to_entry(&data) else { return Ok(None) };
     // (issue 4222: as in `list_dir`, where the item stands can make it a synced one)
-    let roots = sync_root_paths();
-    let folded_roots = folded_paths(&roots);
-    if inside_folded_sync_root(dir, &folded_roots) || child_is_sync_root(dir, &e.name, &folded_roots) {
+    if synced_by_where_it_stands(dir, &e.name, &folded_sync_roots()) {
         e.cloud = true;
     }
     if e.is_dir() && e.attrs & (attrs::READONLY | attrs::SYSTEM) != 0 && !crate::localized::is_network(dir) {
@@ -416,18 +499,20 @@ fn is_drive_root(dir: &Path) -> bool {
 }
 
 /// A Cloud Files placeholder's reparse tag (IO_REPARSE_TAG_CLOUD and its sixteen provider subtypes `0x9000_X01A`).
-fn is_cloud_tag(tag: u32) -> bool {
+pub(crate) fn is_cloud_tag(tag: u32) -> bool {
     const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
     const SUBTYPE_BITS: u32 = 0x0000_F000;
     tag & !SUBTYPE_BITS == IO_REPARSE_TAG_CLOUD
 }
 
-/// The registered sync roots, read again at most once a minute: a listing is asked for often and
-/// the roots change only when a sync program is set up or removed.
-fn sync_root_paths() -> Vec<std::path::PathBuf> {
+/// The registered sync roots, folded as paths are compared here, read again at most once a
+/// minute: a listing is asked for often and the roots change only when a sync program is set up
+/// or removed. The folded roots are shared, so a listing or a changed name takes a reference
+/// instead of a fresh copy of every root, folded again.
+fn folded_sync_roots() -> std::sync::Arc<[String]> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, Vec<std::path::PathBuf>)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Instant, std::sync::Arc<[String]>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((at, roots)) = &*cache {
         if at.elapsed() < Duration::from_secs(60) {
@@ -435,8 +520,20 @@ fn sync_root_paths() -> Vec<std::path::PathBuf> {
         }
     }
     let roots: Vec<std::path::PathBuf> = crate::syncroots::list().into_iter().map(|r| r.path).collect();
-    *cache = Some((Instant::now(), roots.clone()));
-    roots
+    let folded: std::sync::Arc<[String]> = folded_paths(&roots).into();
+    *cache = Some((Instant::now(), folded.clone()));
+    folded
+}
+
+/// Whether the entry `name` in `dir` counts as synced by where it stands (issue 4222): `dir` is a
+/// registered sync root or stands inside one, or the entry itself is a root. The folder is folded
+/// once for both checks, and not at all when there are no sync roots.
+fn synced_by_where_it_stands(dir: &Path, name: &str, folded_roots: &[String]) -> bool {
+    if folded_roots.is_empty() {
+        return false;
+    }
+    let folded_dir = folded_path(dir);
+    inside_folded_dir(&folded_dir, folded_roots) || ChildSyncRoots::new(dir, &folded_dir, folded_roots).contains(name)
 }
 
 /// A path as paths are compared here: one separator, no long path prefix, no trailing separator,
@@ -453,12 +550,73 @@ fn folded_paths(roots: &[std::path::PathBuf]) -> Vec<String> {
 
 /// Whether the entry `name` in `dir` is itself a registered sync root (the root folder listed
 /// inside its parent). The roots are folded once for the whole listing.
+#[cfg(test)]
 fn child_is_sync_root(dir: &Path, name: &str, folded_roots: &[String]) -> bool {
-    if folded_roots.is_empty() {
-        return false;
+    ChildSyncRoots::new(dir, &folded_path(dir), folded_roots).contains(name)
+}
+
+/// A plain ASCII drive-letter path with `\` separators, below the drive root: `C:\Users\me`,
+/// optionally with one trailing `\`. No forward slash, no doubled separator, no second colon,
+/// nothing non-ASCII or unprintable.
+fn plain_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && b.iter().all(|&c| (0x20..0x7f).contains(&c) && c != b'/')
+        && !b[2..].contains(&b':')
+        && !s.contains("\\\\")
+}
+
+/// A plain entry name: ASCII, no separator or colon, not `.` or `..`.
+fn plain_entry_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && name.bytes().all(|c| (0x20..0x7f).contains(&c) && !matches!(c, b'\\' | b'/' | b':'))
+}
+
+/// The sync roots that can stand directly in the folder being listed, worked out once for the
+/// whole listing: a root can only be an entry of `dir` when the root's parent is `dir`, and for
+/// almost every folder no root's parent is, so its entries skip the check entirely instead of
+/// each joining and folding its full path to compare against the roots (issue 4222's check).
+/// When a root can stand here, only its name is compared, without allocating. `names` is `None`
+/// when the folder or a root is not a plain drive-letter path (a drive root, a network or
+/// `\\?\` path, a forward slash, anything non-ASCII): then every entry is checked by its joined,
+/// folded path exactly as before, and so is any entry whose name is not plain.
+struct ChildSyncRoots<'a> {
+    dir: &'a Path,
+    folded_roots: &'a [String],
+    names: Option<Vec<&'a str>>,
+}
+
+impl<'a> ChildSyncRoots<'a> {
+    fn new(dir: &'a Path, folded_dir: &str, folded_roots: &'a [String]) -> Self {
+        let names = dir.to_str().filter(|d| plain_drive_path(d)).and_then(|_| {
+            let mut names = Vec::new();
+            for root in folded_roots {
+                if !plain_drive_path(root) || root.ends_with('\\') {
+                    return None;
+                }
+                if let Some((parent, name)) = root.rsplit_once('\\') {
+                    if parent == folded_dir {
+                        names.push(name);
+                    }
+                }
+            }
+            Some(names)
+        });
+        Self { dir, folded_roots, names }
     }
-    let child = folded_path(&dir.join(name));
-    folded_roots.iter().any(|root| *root == child)
+
+    fn contains(&self, name: &str) -> bool {
+        match &self.names {
+            Some(names) if plain_entry_name(name) => names.iter().any(|root| root.eq_ignore_ascii_case(name)),
+            _ if self.folded_roots.is_empty() => false,
+            _ => {
+                let child = folded_path(&self.dir.join(name));
+                self.folded_roots.iter().any(|root| *root == child)
+            }
+        }
+    }
 }
 
 /// [`inside_folded_sync_root`] from the roots' paths, for a single lookup (a listing folds them
@@ -472,10 +630,15 @@ fn inside_sync_root(dir: &Path, roots: &[std::path::PathBuf]) -> bool {
 /// synced by where they stand: a plain folder beside a sync root does not (issue 2613) and an old
 /// pinned attribute outside one does not either (issue 3437). The roots are already folded: a
 /// listing asks this of every entry and does not rewrite the drive's roots for each one.
+#[cfg(test)]
 fn inside_folded_sync_root(dir: &Path, folded_roots: &[String]) -> bool {
-    let dir = folded_path(dir);
+    inside_folded_dir(&folded_path(dir), folded_roots)
+}
+
+/// [`inside_folded_sync_root`] from the folder already folded, so a listing folds it once.
+fn inside_folded_dir(folded_dir: &str, folded_roots: &[String]) -> bool {
     folded_roots.iter().any(|root| {
-        dir == *root || dir.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\'))
+        folded_dir == root || folded_dir.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\'))
     })
 }
 
@@ -541,6 +704,43 @@ mod tests {
             let units: Vec<_> = name.encode_utf16().collect();
             d.cFileName[..units.len()].copy_from_slice(&units);
             assert!(to_entry(&d).is_none());
+        }
+    }
+
+    /// Issue 7641: an error and then "nothing here" is asked for a third time; an empty folder is asked for twice, without a wait.
+    #[test]
+    fn a_share_that_says_empty_after_an_error_is_asked_once_more() {
+        use super::ask_the_share;
+        let run = |answers: Vec<(Result<usize, ListError>, bool)>| {
+            let (mut answers, mut waited) = (answers.into_iter(), Vec::new());
+            let looks = ask_the_share(&|| false, &mut |ms| waited.push(ms), &mut |_| answers.next().expect("one look too many"));
+            assert_eq!(answers.next().is_some(), false, "a look was left out");
+            (looks.answer.ok(), looks.first_error.is_some(), looks.count, waited)
+        };
+        let bad = || (Err(ListError::Os(6)), false);
+        assert_eq!(run(vec![(Ok(5), true)]), (Some(5), false, 1, vec![]));
+        assert_eq!(run(vec![(Ok(0), false), (Ok(0), false)]), (Some(0), false, 2, vec![]));
+        assert_eq!(run(vec![(Ok(0), false), (Ok(3), true)]), (Some(3), false, 2, vec![]));
+        assert_eq!(run(vec![bad(), (Ok(7), true)]), (Some(7), true, 2, vec![150]));
+        assert_eq!(run(vec![bad(), (Ok(0), false), (Ok(7), true)]), (Some(7), true, 3, vec![150, 500]));
+        assert_eq!(run(vec![bad(), bad(), bad()]), (None, true, 3, vec![150, 500]));
+        // (entries were handed over before the failure: asking again would show them twice)
+        assert_eq!(run(vec![(Err(ListError::Os(64)), true)]), (None, false, 1, vec![]));
+        assert_eq!(run(vec![(Err(ListError::AccessDenied), false)]), (None, false, 1, vec![]));
+    }
+
+    /// Issue 7641: a passing answer of a share is asked for again, a plain one is not; the code is the failed call's own.
+    #[test]
+    fn a_share_is_asked_again_only_after_an_answer_that_can_pass() {
+        use super::{asks_the_share_again, win32_code};
+        for again in [Ok(0), Err(ListError::NotFound), Err(ListError::InvalidName), Err(ListError::Os(6))] {
+            assert!(asks_the_share_again(&again), "{again:?}");
+        }
+        for plain in [Ok(3), Err(ListError::AccessDenied), Err(ListError::NetworkPath), Err(ListError::ServerSilent), Err(ListError::Cancelled)] {
+            assert!(!asks_the_share_again(&plain), "{plain:?}");
+        }
+        for code in [2, 6, 18, 123, 267] {
+            assert_eq!(win32_code(&windows::core::Error::from(windows::core::HRESULT::from_win32(code))), code);
         }
     }
 
@@ -616,6 +816,42 @@ mod tests {
         assert!(child_is_sync_root(Path::new(r"C:\Users\me"), "onedrive", &folded));
         assert!(!child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive old", &folded));
         assert!(!child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive", &[]));
+        // no root stands in an unrelated folder, whatever the entry is called
+        assert!(!child_is_sync_root(Path::new(r"C:\Windows\WinSxS"), "OneDrive", &folded));
+        // a root directly under a drive root is still found there, and only there
+        let at_root = folded_paths(&[std::path::PathBuf::from(r"C:\OneDrive")]);
+        assert!(child_is_sync_root(Path::new(r"C:\"), "OneDrive", &at_root));
+        assert!(!child_is_sync_root(Path::new(r"C:\"), "Other", &at_root));
+        assert!(!child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive", &at_root));
+        // paths that are not plain drive-letter paths keep the joined-path check:
+        // non-ASCII (letters still fold the Unicode way), forward slashes, network
+        // and long paths
+        let accented = folded_paths(&[std::path::PathBuf::from(r"C:\Users\José\OneDrive")]);
+        assert!(child_is_sync_root(Path::new(r"C:\Users\José"), "onedrive", &accented));
+        assert!(!child_is_sync_root(Path::new(r"C:\Users\José"), "Other", &accented));
+        let accented_name = folded_paths(&[std::path::PathBuf::from(r"C:\Users\me\JoséDrive")]);
+        assert!(child_is_sync_root(Path::new(r"C:\Users\me"), "JOSÉDRIVE", &accented_name));
+        assert!(child_is_sync_root(Path::new("C:/Users/me"), "OneDrive", &folded));
+        assert!(child_is_sync_root(Path::new(r"\\?\C:\Users\me"), "OneDrive", &folded));
+        let network = folded_paths(&[std::path::PathBuf::from(r"\\server\share\me\OneDrive")]);
+        assert!(child_is_sync_root(Path::new(r"\\server\share\me"), "OneDrive", &network));
+        assert!(!child_is_sync_root(Path::new(r"\\server\share\me"), "Other", &network));
+    }
+
+    /// A changed name is told synced by where it stands, as in a listing: a child of a sync root,
+    /// the root itself listed in its parent, and nothing beside or away from a root. With no sync
+    /// roots nothing counts.
+    #[test]
+    fn a_changed_name_counts_as_synced_by_where_it_stands() {
+        let folded = folded_paths(&[std::path::PathBuf::from(r"C:\Users\me\OneDrive")]);
+        assert!(synced_by_where_it_stands(Path::new(r"C:\Users\me\OneDrive"), "Photos", &folded));
+        assert!(synced_by_where_it_stands(Path::new(r"c:\users\me\onedrive\Photos"), "2026.jpg", &folded));
+        assert!(synced_by_where_it_stands(Path::new(r"C:\Users\me"), "OneDrive", &folded));
+        assert!(synced_by_where_it_stands(Path::new(r"C:\Users\me"), "onedrive", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Users\me"), "Documents", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Users\me\OneDrive old"), "Photos", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Windows"), "OneDrive", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Users\me"), "OneDrive", &[]));
     }
 
     #[test]

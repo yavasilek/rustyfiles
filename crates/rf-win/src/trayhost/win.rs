@@ -57,7 +57,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use super::core::{Core, CoreConfig};
 use super::host::TrayHostConfig;
 use super::handshake::Handshake;
-use super::lifecycle::{EXPLORER_WAIT_MAX_POLLS, ExplorerWait, Lifecycle, TICK_MS, props_to_remove, should_mirror_prop, should_wait_for_explorer, wait_for_explorer};
+use super::lifecycle::{EXPLORER_WAIT_MAX_POLLS, ExplorerWait, Lifecycle, TICK_MS, announcement_crashes, props_to_remove, should_mirror_prop, should_wait_for_explorer, wait_for_explorer};
 use super::model::IconBitmap;
 use super::pixels;
 use super::relay::{MsgSender, RelayCore, TrayFinder};
@@ -143,7 +143,7 @@ impl TrayFinder for Win32Finder {
 /// The first `Shell_TrayWnd` in z-order, without asking who owns it: the very call programs make (`FindWindow` by class, which stops
 /// at the first match inside the window manager instead of walking every top-level window and copying its class name; the tick asks
 /// every 250 ms).
-fn first_tray_hwnd() -> Option<isize> {
+pub(crate) fn first_tray_hwnd() -> Option<isize> {
     let h = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
     Some(h.0 as isize)
 }
@@ -185,6 +185,21 @@ impl MsgSender for Win32Sender {
                 Outcome::TargetGone
             }
         }
+    }
+
+    fn is_from(&self, target: isize, raw: Raw) -> bool {
+        // (shell32 puts the icon's window into wParam; only icon requests are looked at, a toolbar request needs Explorer's answer)
+        if raw.msg != WM_COPYDATA || raw.wparam == 0 || raw.lparam == 0 {
+            return false;
+        }
+        // SAFETY: the pointer is the sender's COPYDATASTRUCT, copied by the system and valid while our window procedure runs.
+        let kind = unsafe { (*(raw.lparam as *const COPYDATASTRUCT)).dwData };
+        if kind != crate::tray_wire::DW_NOTIFY_ICON {
+            return false;
+        }
+        let thread = |h: isize| unsafe { GetWindowThreadProcessId(hwnd_of(h), None) };
+        let sender = thread(raw.wparam as isize);
+        sender != 0 && sender == thread(target)
     }
 
     fn post(&self, target: isize, raw: Raw) -> bool {
@@ -234,6 +249,7 @@ impl OwnerSend for Win32Owners {
 
 // ---------------------------------------------------------------- the broadcast
 
+#[derive(Clone, Copy)]
 pub struct Win32Broadcast {
     pub taskbar_created: u32,
 }
@@ -246,14 +262,21 @@ impl Broadcast for Win32Broadcast {
             }
             let told = tell_message_only_windows(self.taskbar_created);
             log::info!("tray host: TaskbarCreated also sent to {told} message-only windows");
+            crate::dock::toolbar::tell_all_buttons_are_there();
         }
     }
+}
+
+/// Whether `TaskbarCreated` must not be sent to window `h` by its handle, because its program crashes on it (issue 8034).
+pub(crate) fn must_not_hear_announcement(h: HWND) -> bool {
+    class_of(h).is_some_and(|c| announcement_crashes(&c))
 }
 
 /// Sends `msg` to every message-only window of another process. A broadcast reaches top-level windows only, and some programs keep
 /// their tray icon on a message-only window (NVIDIA's display container does, `NotificationIconWindowClass`): they never heard the
 /// announcement and never added their icon to the host (issue 768, 2 of 11 icons in the dock). A window that did not register the
-/// message ignores it, as it ignores the broadcast. Returns how many were sent to.
+/// message ignores it, as it ignores the broadcast; the ones that crash on it are left out ([`must_not_hear_announcement`]). Returns
+/// how many were sent to.
 fn tell_message_only_windows(msg: u32) -> usize {
     let own = std::process::id();
     let mut told = 0;
@@ -267,7 +290,7 @@ fn tell_message_only_windows(msg: u32) -> usize {
         after = h;
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        if pid != 0 && pid != own && unsafe { SendNotifyMessageW(h, msg, WPARAM(0), LPARAM(0)) }.is_ok() {
+        if pid != 0 && pid != own && !must_not_hear_announcement(h) && unsafe { SendNotifyMessageW(h, msg, WPARAM(0), LPARAM(0)) }.is_ok() {
             told += 1;
         }
     }
@@ -529,6 +552,9 @@ impl TrayWindow for Win32Window {
     }
 
     fn raise(&mut self) {
+        if crate::dock::island::topmost_suppressed() {
+            return;
+        }
         if let Some(h) = self.hwnd {
             // OUR window only; Explorer's is never touched
             unsafe {
@@ -629,31 +655,47 @@ thread_local! {
     static EXPLORER_BAND: Cell<isize> = const { Cell::new(0) };
 }
 
-// A cross-process toolbar is a shared shell atom belonging to our tray host.
-// Ignore other encodings. Copy at most seven records from the mapped page before
-// the call returns. Only the sending app frees this block.
+/// Whether `value`, as a program sent it, can name a block of shared memory of ours. On Windows 11 it is an atom whose name holds the
+/// process it is for (`atom_owner`); an older Windows sends the handle itself, duplicated into our process, and only the atom was
+/// taken (Spotify's buttons never came on Windows 10, 1.3.6-beta.4; not measured there). Pure.
+fn names_our_block(value: isize, atom_owner: Option<u32>, pid: u32) -> bool {
+    match atom_owner {
+        Some(owner) => owner == pid,
+        None => value > 0 && value <= i32::MAX as isize && value % 4 == 0,
+    }
+}
+
+// A cross-process toolbar is a shared shell block belonging to our tray host (`names_our_block`).
+// Copy at most seven records from the mapped page before the call returns. Only the sending app
+// frees this block. What can't be read is written in the log: a program shows no sign of it.
 fn thumbnail_buttons(msg: u32, wp: WPARAM, lp: LPARAM) {
     use crate::dock::toolbar;
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_MAPPED, PAGE_READONLY, PAGE_READWRITE};
     use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
-    if !toolbar::enabled() || !matches!(msg, toolbar::ADD | toolbar::UPDATE) || !(0xc000..=0xffff).contains(&lp.0) {
+    if !toolbar::enabled() || !matches!(msg, toolbar::ADD | toolbar::UPDATE) {
         return;
     }
-    let mut name = [0u16; 64];
-    let len = unsafe { GlobalGetAtomNameW(lp.0 as u16, &mut name) } as usize;
     let pid = std::process::id();
-    if len != 32 || shared_atom_owner_pid(&String::from_utf16_lossy(&name[..len])) != Some(pid) { return; }
+    let atom_owner = if (0xc000..=0xffff).contains(&lp.0) {
+        let mut name = [0u16; 64];
+        let len = unsafe { GlobalGetAtomNameW(lp.0 as u16, &mut name) } as usize;
+        (len == 32).then(|| shared_atom_owner_pid(&String::from_utf16_lossy(&name[..len]))).flatten()
+    } else {
+        None
+    };
+    let unread = |why: &str| log::info!("taskband: the preview buttons of window {:#x} were not read, {why} ({:#x})", wp.0, lp.0);
+    if !names_our_block(lp.0, atom_owner, pid) { return unread("not a block of ours"); }
     let mut bytes = [0u8; toolbar::CAPACITY];
     unsafe {
         let p = SHLockShared(HANDLE(lp.0 as _), pid);
-        if p.is_null() { return; }
+        if p.is_null() { return unread("the block can't be opened"); }
         let mut info = MEMORY_BASIC_INFORMATION::default();
         let ok = VirtualQuery(Some(p), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0
             && info.Type == MEM_MAPPED && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
             && (p as usize).saturating_sub(info.BaseAddress as usize).saturating_add(bytes.len()) <= info.RegionSize;
         if ok { std::ptr::copy_nonoverlapping(p.cast::<u8>(), bytes.as_mut_ptr(), bytes.len()); }
         let _ = SHUnlockShared(p);
-        if !ok { return; }
+        if !ok { return unread("the block has another shape"); }
     }
     toolbar::receive(wp.0 as isize, msg == toolbar::ADD, &bytes, read_icon);
 }
@@ -1042,6 +1084,13 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     let me = life.window().hwnd().unwrap_or(0);
     core.set_self(me);
     LIFE.with(|l| *l.borrow_mut() = Some(life));
+    // Only now ask programs to add their icons again, and with no borrow of LIFE held: a program that answers by deleting its
+    // icon at once (the tray-icon crate, ShareX) makes Explorer raise its window, and the window procedure needs LIFE to put ours
+    // back in front before that program's add, or the add goes to Explorer and the icon never shows in the dock (issue 7848).
+    let announcer = LIFE.with(|l| l.borrow_mut().as_mut().and_then(|life| life.announcer()));
+    if let Some(mut announcer) = announcer {
+        announcer.taskbar_created();
+    }
     let closed_meanwhile = hs.published(me);
     log::info!(
         "tray host: window made{}; Explorer's tray window {}",
@@ -1110,6 +1159,18 @@ mod gdi_tests {
                 let _ = DeleteObject(HGDIOBJ(hbm_color.0));
             }
             icon
+        }
+    }
+
+    #[test]
+    fn a_block_of_preview_buttons_comes_as_an_atom_or_as_a_handle() {
+        // Windows 11: an atom that says whose it is
+        assert!(names_our_block(0xc123, Some(7), 7));
+        assert!(!names_our_block(0xc123, Some(8), 7), "another program's");
+        // an older Windows: a handle in our process, always a multiple of four
+        assert!(names_our_block(0x4f8, None, 7));
+        for no in [0, -1, -4, 0x4f9, i32::MAX as isize + 5] {
+            assert!(!names_our_block(no, None, 7), "{no}");
         }
     }
 
@@ -1263,5 +1324,25 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
             let _ = SHUnlockShared(p);
             written
         }
+    }
+
+    fn full_screen(&self) -> bool {
+        crate::dock::fullscreen::foreground_is_fullscreen()
+    }
+
+    fn monitor(&self, rect: Option<crate::tray_wire::Rect>) -> isize {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromRect};
+        // SAFETY: both only read the values they are given.
+        let mon = match rect {
+            Some(r) => unsafe { MonitorFromRect(&RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, MONITOR_DEFAULTTONEAREST) },
+            None => unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) },
+        };
+        mon.0 as isize
+    }
+
+    fn window_exists(&self, hwnd: isize) -> bool {
+        // SAFETY: a check of a handle; any value is allowed.
+        unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))).as_bool() }
     }
 }
